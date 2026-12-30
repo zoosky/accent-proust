@@ -41,7 +41,7 @@ strip = true
 
 [package]
 name = "accent-proust"
-version = "0.13.1"
+version = "0.13.2"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
@@ -128,6 +128,10 @@ name = "conformance"
 required-features = ["pulldown-cmark-tokenizer"]
 
 [[test]]
+name = "node_limit"
+required-features = ["pulldown-cmark-tokenizer"]
+
+[[test]]
 name = "parser"
 required-features = ["pulldown-cmark-tokenizer"]
 
@@ -177,6 +181,10 @@ required-features = ["pulldown-cmark-tokenizer"]
 
 [[test]]
 name = "parse_proptests"
+required-features = ["pulldown-cmark-tokenizer"]
+
+[[test]]
+name = "transform_depth"
 required-features = ["pulldown-cmark-tokenizer"]
 
 [[test]]

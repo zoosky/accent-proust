@@ -33,7 +33,7 @@ pub use pulldown::PulldownTokenizer;
 
 use std::ops::Range;
 
-use crate::ast::Node;
+use crate::ast::{Node, NodeType};
 use crate::transform;
 
 /// How to parse a document.
@@ -162,6 +162,64 @@ pub fn parse(source: &str) -> Node<'_> {
     parse_with(source, &PulldownTokenizer::new(), &ParseOptions::new())
 }
 
+/// The document needs more nodes than [`parse_within`] may build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the document has more nodes than the limit")]
+#[non_exhaustive]
+pub struct NodeLimitExceeded;
+
+/// Parse a document into at most `nodes` nodes, and take the ones it has from
+/// `nodes`.
+///
+/// A node needs several hundred bytes, and one can come from each byte of
+/// source. A host that parses text it does not trust bounds the memory of the
+/// tree with this. One counter for several parses bounds them together; a host
+/// that drops a tree can add its nodes again.
+///
+/// The parse stops when it has built more nodes than the limit, so the tree
+/// never uses the memory. A few nodes that it builds aren't in the tree, for
+/// example the label of an image, which becomes the `alt` attribute. They
+/// count for the limit, but the parse doesn't take them from `nodes`.
+///
+/// Bound the length of `source` too: the limit doesn't count the events of the
+/// tokenizer, or the text, the attributes, the errors, and the annotations
+/// that a node holds. They need up to about 200 bytes for each byte of source,
+/// and one thing doesn't depend on the length: pulldown-cmark fills short table
+/// rows with empty cells, up to 262,144 of them in each run of Markdown between
+/// two tags. Those are nodes, but their events come before the limit counts.
+///
+/// ```
+/// # #[cfg(feature = "pulldown-cmark-tokenizer")] {
+/// use accent_proust::parse::{ParseOptions, PulldownTokenizer, parse_within};
+///
+/// let (tokenizer, options) = (PulldownTokenizer::new(), ParseOptions::new());
+/// let mut nodes = 6;
+/// // A document, a paragraph, an inline, and a text.
+/// assert!(parse_within("one\n", &tokenizer, &options, &mut nodes).is_ok());
+/// assert_eq!(nodes, 2);
+/// assert!(parse_within("two\n", &tokenizer, &options, &mut nodes).is_err());
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// [`NodeLimitExceeded`] when the parse builds more nodes. `nodes` then stays as
+/// it was.
+pub fn parse_within<'s>(
+    source: &'s str,
+    tokenizer: &dyn Tokenizer,
+    options: &ParseOptions<'s>,
+    nodes: &mut usize,
+) -> Result<Node<'s>, NodeLimitExceeded> {
+    let mut document = build(source, tokenizer, options, *nodes).ok_or(NodeLimitExceeded)?;
+    // The rewrite adds a few nodes to a table, and drops some.
+    rewrite_tables(&mut document, options);
+    *nodes = nodes
+        .checked_sub(1 + document.walk().count())
+        .ok_or(NodeLimitExceeded)?;
+    Ok(document)
+}
+
 /// Parse a document.
 ///
 /// The tokenizer is a parameter rather than a type parameter so that a host can
@@ -175,8 +233,14 @@ pub fn parse_with<'s>(
     tokenizer: &dyn Tokenizer,
     options: &ParseOptions<'s>,
 ) -> Node<'s> {
-    let mut document = build(source, tokenizer, options);
+    // Without a limit there is always a document.
+    let mut document = build(source, tokenizer, options, usize::MAX)
+        .unwrap_or_else(|| Node::new(NodeType::Document));
+    rewrite_tables(&mut document, options);
+    document
+}
 
+fn rewrite_tables(document: &mut Node<'_>, options: &ParseOptions<'_>) {
     // Upstream runs its transform list here, at the end of `parser()`, and the
     // list has exactly one member. Running it inside the parse rather than
     // leaving it to the caller is what makes `{% table %}` a table for every
@@ -186,8 +250,7 @@ pub fn parse_with<'s>(
         Some(tags) => tags.iter().map(String::as_str).collect(),
         None => transform::table::DEFAULT_CONDITIONAL_TAGS.to_vec(),
     };
-    transform::table::apply(&mut document, &conditional);
-    document
+    transform::table::apply(document, &conditional);
 }
 
 /// How many times [`build`] segments a document before it puts no comment
@@ -200,13 +263,21 @@ pub fn parse_with<'s>(
 /// before it. The bound keeps a document built to need more linear.
 const COMMENT_PASSES: usize = 4;
 
-/// Segment and build the document, refusing every comment block the
-/// tokenizer does not read as one HTML block line ([`CommentLines`]).
+/// Segment and build the document with at most `limit` nodes, refusing every
+/// comment block the tokenizer does not read as one HTML block line
+/// ([`CommentLines`]).
 ///
 /// [`CommentLines`]: segment::CommentLines
-fn build<'s>(source: &'s str, tokenizer: &dyn Tokenizer, options: &ParseOptions<'s>) -> Node<'s> {
+fn build<'s>(
+    source: &'s str,
+    tokenizer: &dyn Tokenizer,
+    options: &ParseOptions<'s>,
+    limit: usize,
+) -> Option<Node<'s>> {
     let mut refused = Vec::new();
     let mut code = None;
+    // One for the parse, so that reading again for comments has no new one.
+    let mut budget = document::reread_budget(source.len());
     for _ in 0..COMMENT_PASSES {
         let spanning = segment::CommentLines::Except {
             refused: &refused,
@@ -214,10 +285,14 @@ fn build<'s>(source: &'s str, tokenizer: &dyn Tokenizer, options: &ParseOptions<
         };
         let segmentation = segment::segment_with(source, options.allow_comments, &spanning);
         let mut misplaced = Vec::new();
-        let document =
-            document::Builder::new(source, options).run(&segmentation, tokenizer, &mut misplaced);
+        let built = document::Builder::new(source, options, limit).run(
+            &segmentation,
+            tokenizer,
+            &mut misplaced,
+            &mut budget,
+        )?;
         if misplaced.is_empty() {
-            return document;
+            return Some(built);
         }
         refused.extend(misplaced);
         refused.sort_unstable();
@@ -231,7 +306,12 @@ fn build<'s>(source: &'s str, tokenizer: &dyn Tokenizer, options: &ParseOptions<
         options.allow_comments,
         &segment::CommentLines::Never,
     );
-    document::Builder::new(source, options).run(&segmentation, tokenizer, &mut Vec::new())
+    document::Builder::new(source, options, limit).run(
+        &segmentation,
+        tokenizer,
+        &mut Vec::new(),
+        &mut budget,
+    )
 }
 
 /// Where the tokenizer reads a code block when no comment block that spans

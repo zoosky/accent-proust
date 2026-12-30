@@ -6,7 +6,10 @@
 
 mod support;
 
+use accent_proust::ast::ErrorLevel;
+use accent_proust::builtins;
 use accent_proust::parse::parse;
+use accent_proust::validate::validate_tree;
 use support::outline;
 
 const PARAGRAPH_THEN_HR: &str = "\
@@ -122,6 +125,11 @@ fn bare_carriage_returns_end_lines() {
     );
     assert_eq!(outline(&parse("#a\r---\r")), paragraph_then_hr("#a"));
     assert_eq!(outline(&parse("#a\r\n---\r\n")), paragraph_then_hr("#a"));
+    // Each underline is uncovered by the one before it.
+    assert_eq!(
+        outline(&parse("a\r-\r-\r-\r")),
+        outline(&parse("a\n-\n-\n-\n"))
+    );
 }
 
 #[test]
@@ -255,4 +263,113 @@ fn a_control_character_the_author_wrote_is_kept() {
         );
         assert!(tree.contains("text content=\"===\""), "{source:?}:\n{tree}");
     }
+}
+
+/// The bytes that a small document may tokenize again.
+const BUDGET: usize = 10_000_000;
+
+/// More underlines than the budget lets the parser undo, each uncovered by the
+/// one before: the rest stays a heading and a list, and their text is kept.
+#[test]
+fn underlines_past_the_budget_stay_as_the_tokenizer_reads_them() {
+    let underlines = 3000;
+    let source = format!("a\n{}", "-\n".repeat(underlines));
+    let undone = BUDGET / source.len();
+    let drawn = outline(&parse(&source));
+    assert_eq!(drawn.matches("heading level=2").count(), 1);
+    assert_eq!(drawn.matches("text content=\"-\"").count(), undone);
+    assert_eq!(drawn.matches("  item\n").count(), underlines - undone - 1);
+}
+
+/// Raw HTML that only the last reading uncovers is still text, and nothing in
+/// it is read as markdown. With one underline less, another reading does that.
+#[test]
+fn raw_html_left_after_the_last_reading_stays_text() {
+    let html = "<!-- *x* ok -->";
+    let source = |underlines| format!("a\n{}      {html}\n", "-\n".repeat(underlines));
+    // The budget has exactly one reading for each of these underlines.
+    let underlines = 2230;
+    assert_eq!(BUDGET / source(underlines).len(), underlines);
+    let left = outline(&parse(&source(underlines)));
+    assert!(left.contains(&format!("text content=\"{html}\"")));
+    assert!(!left.contains("em marker"));
+    assert!(outline(&parse(&source(underlines - 1))).contains("em marker"));
+}
+
+/// The budget is one for the document, so a run after one that spent it has
+/// none, and a small run that fits what is left is still read again.
+#[test]
+fn the_runs_of_a_document_share_the_budget() {
+    let chain = format!("a\n{}", "-\n".repeat(3000));
+    let source = format!("{chain}{{% t /%}}\n{chain}{{% t /%}}\nb\n-\n");
+    let drawn = outline(&parse(&source));
+    assert_eq!(
+        drawn.matches("heading level=2").count(),
+        2,
+        "{}",
+        drawn.len()
+    );
+}
+
+/// A sample whose opening fence an HTML block hides. Until it is read again,
+/// every later fence opens where one closes.
+const SAMPLE: &str = "<details>\n```\nline 1\n\nline 2\n```\n</details>\n\n";
+
+/// Each reading of the run uncovers one sample, so many samples need many
+/// readings. All of them are read as the first one is.
+#[test]
+fn many_fences_behind_html_lines_stay_code() {
+    let one = outline(&parse(SAMPLE));
+    let body = one.strip_prefix("document\n").expect("a document");
+    assert_eq!(body.matches("fence content=\"line 1").count(), 1, "{one}");
+    for samples in [60, 150] {
+        let many = outline(&parse(&SAMPLE.repeat(samples)));
+        assert_eq!(
+            many,
+            format!("document\n{}", body.repeat(samples)),
+            "{samples}"
+        );
+    }
+}
+
+/// The lines of each `reading-budget-exceeded` error that `validate_tree`
+/// gives, counted from 0.
+fn budget_errors(source: &str) -> Vec<usize> {
+    let document = parse(source);
+    validate_tree(&document, &builtins::config())
+        .into_iter()
+        .filter(|found| found.error.id == "reading-budget-exceeded")
+        .map(|found| {
+            assert_eq!(found.error.level, ErrorLevel::Error);
+            found.lines[0]
+        })
+        .collect()
+}
+
+#[test]
+fn a_document_within_the_budget_has_no_error_for_it() {
+    assert_eq!(budget_errors("a\n-\n-\n"), []);
+    assert_eq!(budget_errors(&SAMPLE.repeat(150)), []);
+}
+
+/// One error, on the first line that the last reading would still change.
+#[test]
+fn past_the_budget_an_error_names_the_first_line_left() {
+    let source = format!("a\n{}", "-\n".repeat(3000));
+    let undone = BUDGET / source.len();
+    // The `a`, then one line for each underline that was undone.
+    assert_eq!(budget_errors(&source), [undone + 1]);
+    // And for raw HTML, which only the last reading uncovers.
+    let html = format!("a\n{}      <!-- *x* ok -->\n", "-\n".repeat(2230));
+    assert_eq!(budget_errors(&html), [2231]);
+}
+
+/// Each run that is left has its own error.
+#[test]
+fn each_run_past_the_budget_has_one_error() {
+    let chain = format!("a\n{}", "-\n".repeat(3000));
+    let source = format!("{chain}{{% t /%}}\n{chain}");
+    let undone = BUDGET / chain.len();
+    // The second run has no reading left but its first.
+    assert_eq!(budget_errors(&source), [undone + 1, 3002 + 1]);
 }

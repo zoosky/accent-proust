@@ -258,3 +258,59 @@ fn max_tag_opening_width_breaks_a_long_opening() -> Result<(), Box<dyn Error>> {
     assert!(narrow.lines().count() > 3, "{narrow}");
     Ok(())
 }
+
+/// More underlines than the parser undoes, so what it reads is not what the
+/// author wrote, and the tree carries `reading-budget-exceeded`.
+fn past_the_budget() -> String {
+    format!("a\n{}", "-\n".repeat(3000))
+}
+
+#[test]
+fn a_document_past_the_reading_budget_is_refused_in_every_mode() -> Result<(), Box<dyn Error>> {
+    let directory = scratch()?;
+    let over = directory.path().join("over.md");
+    let messy = directory.path().join("messy.md");
+    let source = past_the_budget();
+    fs::write(&over, &source)?;
+    let over_path = over.to_string_lossy().into_owned();
+    let messy_path = messy.to_string_lossy().into_owned();
+    // The first line left as it was, counted from 1: the `a`, then 1666
+    // underlines undone.
+    let named = format!("{over_path}:1668: error[reading-budget-exceeded]");
+
+    for mode in [None, Some("--check"), Some("--write")] {
+        fs::write(&messy, MESSY)?;
+        let mut args = vec!["fmt"];
+        args.extend(mode);
+        args.extend([over_path.as_str(), messy_path.as_str()]);
+        let output = run(&args, None)?;
+        assert_eq!(output.status.code(), Some(2), "{mode:?}");
+        let stderr = text(output.stderr)?;
+        assert!(stderr.contains(&named), "{mode:?}: {stderr}");
+        assert_eq!(fs::read_to_string(&over)?, source, "{mode:?}");
+        // The other file is treated as it is alone.
+        let stdout = text(output.stdout)?;
+        match mode {
+            None => assert_eq!(stdout, CLEAN),
+            Some("--check") => {
+                assert!(stdout.contains(&format!("+++ b/{messy_path}")), "{stdout}");
+                assert!(!stdout.contains(&format!("+++ b/{over_path}")), "{stdout}");
+            }
+            _ => assert_eq!(fs::read_to_string(&messy)?, CLEAN),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stdin_past_the_reading_budget_is_refused() -> Result<(), Box<dyn Error>> {
+    let output = run(&["fmt"], Some(&past_the_budget()))?;
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(text(output.stdout)?, "");
+    let stderr = text(output.stderr)?;
+    assert!(
+        stderr.contains("<stdin>:1668: error[reading-budget-exceeded]"),
+        "{stderr}"
+    );
+    Ok(())
+}
