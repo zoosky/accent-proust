@@ -64,6 +64,10 @@ reader wants to know what is wrong, not only where.
 by name rather than as a diff of every line, and rewritten with LF by
 `--write`.
 
+`fmt` refuses a document that has the `reading-budget-exceeded` error: it names
+the file and the line, leaves the file as it is, and exits 2. Code and text can
+be swapped in such a tree. It still formats the other files.
+
 Two options, both defaulting to the library's:
 
 | Flag | Meaning |
@@ -167,7 +171,7 @@ disagree about what `3` is:
 |---|---|
 | 0 | Success; for `--check`, nothing would change |
 | 1 | A document has a problem: `fmt --check` found a file that would change, `validate` found an error |
-| 2 | A usage error, a file that could not be read or written, a configuration that does not declare, or a document the formatter does not settle on |
+| 2 | A usage error, a file that could not be read or written, a configuration that does not declare, a document the formatter does not settle on, or one that `fmt` refuses |
 
 1 and 2 are kept apart so that CI can tell "the docs are wrong" from "the tool
 is misconfigured". They are different alerts.

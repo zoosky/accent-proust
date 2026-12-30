@@ -44,13 +44,14 @@
 //!   writes the link's syntax out as text around its content.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use crate::ast::{AttributeLocation, Lines, Location, Node, NodeType, ValidationError, Value};
 use crate::grammar::{Attribute, AttributeSpan, TagItem, parse_tag_spanned};
 use crate::parse::ParseOptions;
 use crate::parse::annotate::annotate;
-use crate::parse::scan::{CLOSE, OPEN, contains_markdoc_tag_in_url, find_tag_end};
+use crate::parse::scan::{CLOSE, OPEN, TagEnds, contains_markdoc_tag_in_url, find_tag_end};
 use crate::parse::segment::{Block, Segmentation, TagSpan};
 use crate::parse::tokenizer::{Alignment, Container, ContainerKind, Event, Spanned, Tokenizer};
 
@@ -75,7 +76,8 @@ struct Fence {
 /// A link or image the tokenizer has opened and not yet closed.
 struct OpenLink {
     /// Where its text ends so far. A destination and a title follow the text,
-    /// so only a tag past this point can be one of theirs.
+    /// so only a tag past this point can be one of theirs. Only the innermost
+    /// link follows the events; [`Builder::close_link`] hands its end on.
     text_end: usize,
     /// Whether its destination is unsafe, so that its syntax is text and its
     /// content belongs to the run around it.
@@ -86,6 +88,8 @@ struct OpenLink {
     /// Whether it is an autolink, `<...>`, whose text is literal: no escape
     /// and no tag in it is one.
     autolink: bool,
+    /// Whether it is an image, or in one.
+    in_image: bool,
 }
 
 impl OpenLink {
@@ -96,6 +100,7 @@ impl OpenLink {
             refused: false,
             definition: None,
             autolink,
+            in_image: false,
         }
     }
 
@@ -106,6 +111,7 @@ impl OpenLink {
             refused: true,
             definition: None,
             autolink: false,
+            in_image: false,
         }
     }
 }
@@ -123,6 +129,14 @@ pub(crate) struct Builder<'s, 'o> {
     options: &'o ParseOptions<'s>,
     /// Open nodes, innermost last. Never empty: the document is at the bottom.
     stack: Vec<Node<'s>>,
+    /// How many nodes the parse may build.
+    limit: usize,
+    /// How many nodes were attached to another one, also when a later step
+    /// took them out again.
+    attached: usize,
+    /// Whether the parse built more than `limit` nodes. From then on no node
+    /// is kept, and [`Builder::run`] ends.
+    over: bool,
     /// Index in [`Builder::stack`] of the block that owns the open inline run.
     ///
     /// Upstream threads this through `handleToken` as `inlineParent`. It is what
@@ -163,6 +177,13 @@ pub(crate) struct Builder<'s, 'o> {
     skip_to: usize,
     /// Every open link or image, innermost last.
     links: Vec<OpenLink>,
+    /// How many table cells are on the stack.
+    cells: usize,
+    /// How many list items are on the stack.
+    items: usize,
+    /// The last run [`Builder::continuation_column`] was asked about, and its
+    /// answer.
+    run_column: Option<(usize, usize)>,
     /// Where each open block container's span ends, innermost last.
     ///
     /// An inline tag that runs past the end of its block is not a tag: upstream
@@ -174,12 +195,20 @@ pub(crate) struct Builder<'s, 'o> {
 }
 
 impl<'s, 'o> Builder<'s, 'o> {
-    pub(crate) fn new(source: &'s str, options: &'o ParseOptions<'s>) -> Builder<'s, 'o> {
+    pub(crate) fn new(
+        source: &'s str,
+        options: &'o ParseOptions<'s>,
+        limit: usize,
+    ) -> Builder<'s, 'o> {
         Builder {
             source,
             lines: Lines::new(source),
             options,
             stack: vec![Node::new(NodeType::Document)],
+            limit,
+            attached: 0,
+            // The document itself is a node.
+            over: limit == 0,
             inline_parent: None,
             inline_span: None,
             fence: None,
@@ -193,12 +222,16 @@ impl<'s, 'o> Builder<'s, 'o> {
             link_just_opened: false,
             skip_to: 0,
             links: Vec::new(),
+            cells: 0,
+            items: 0,
+            run_column: None,
             ends: Vec::new(),
             comments: Vec::new(),
         }
     }
 
-    /// Walk the segmentation and produce the document node.
+    /// Walk the segmentation and produce the document node, or `None` at the
+    /// first node past the limit.
     ///
     /// When a comment block the segmenter put on one line is not one HTML
     /// block line to the tokenizer, where its `<!--` is goes in `misplaced`,
@@ -213,22 +246,24 @@ impl<'s, 'o> Builder<'s, 'o> {
         segmentation: &Segmentation,
         tokenizer: &dyn Tokenizer,
         misplaced: &mut Vec<usize>,
-    ) -> Node<'s> {
+        budget: &mut usize,
+    ) -> Option<Node<'s>> {
         for block in &segmentation.blocks {
             match block {
                 Block::Markdown(range) => {
                     let text = segmentation.masked.get(range.clone()).unwrap_or("");
                     // Each pass turns at least one underline-shaped line
                     // into one that is not, or one `<` of raw HTML into text,
-                    // so there are never more passes than lines and `<`
-                    // together.
+                    // so they end. One underline can uncover the next, though,
+                    // so many need as many passes, up to the budget.
                     let mut rewritten: Option<String> = None;
-                    let mut passes = text.lines().count() + text.matches('<').count() + 1;
                     let mut sentinels = None;
+                    // Where the first reading that the budget refused would
+                    // have changed the run.
+                    let mut left = None;
                     let events = loop {
                         let buffer = rewritten.as_deref().unwrap_or(text);
                         let events = tokenizer.tokenize(buffer);
-                        passes -= 1;
                         // Sentinels are picked once, and only for a run that
                         // has a heading or raw HTML to look at.
                         if sentinels.is_none()
@@ -258,25 +293,29 @@ impl<'s, 'o> Builder<'s, 'o> {
                             undo_html(setext, buffer, &events, sentinels, &keeps)
                         });
                         match next {
-                            Some(next) if passes > 0 => rewritten = Some(next),
-                            _ => break events,
+                            Some(next) if next.len() <= *budget => {
+                                *budget -= next.len();
+                                rewritten = Some(next);
+                            }
+                            Some(next) => {
+                                left = buffer.bytes().zip(next.bytes()).position(|(a, b)| a != b);
+                                break events;
+                            }
+                            None => break events,
                         }
                     };
                     misplaced.extend(misplaced_comments(&segmentation.comments, range, &events));
                     if !misplaced.is_empty() {
                         continue;
                     }
-                    self.comments = if self.options.allow_comments {
-                        let buffer = rewritten.as_deref().unwrap_or(text);
-                        comment_blocks(buffer, &events)
-                            .into_iter()
-                            .map(|span| range.start + span.start..range.start + span.end)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let mut row_comment_end = 0;
+                    if let Some(at) = left {
+                        self.budget_exceeded(range.start + at);
+                    }
+                    let buffer = rewritten.as_deref().unwrap_or(text);
+                    self.keep_comments(buffer, &events, range.start);
+                    let mut row_comments = RowComments::default();
                     for (event, span) in events {
+                        self.within_limit()?;
                         if self.options.allow_comments
                             && let Some(buffer) = &rewritten
                             && let Event::Text(_) = event
@@ -287,7 +326,7 @@ impl<'s, 'o> Builder<'s, 'o> {
                                 run: range.start,
                                 span: &span,
                             };
-                            if self.row_text(&at, &mut row_comment_end, segmentation) {
+                            if self.row_text(&at, &mut row_comments, segmentation) {
                                 continue;
                             }
                         }
@@ -318,12 +357,13 @@ impl<'s, 'o> Builder<'s, 'o> {
                     self.tag(span, false);
                 }
             }
+            self.within_limit()?;
         }
         self.finish()
     }
 
     /// Close every node still open, marking each as missing its closing tag.
-    fn finish(mut self) -> Node<'s> {
+    fn finish(mut self) -> Option<Node<'s>> {
         self.flush_html_block();
         self.close_inline();
         while self.stack.len() > 1 {
@@ -332,9 +372,13 @@ impl<'s, 'o> Builder<'s, 'o> {
             node.errors.push(ValidationError::missing_closing(&name));
             self.attach(node);
         }
-        self.stack
+        let mut document = self
+            .stack
             .pop()
-            .unwrap_or_else(|| Node::new(NodeType::Document))
+            .unwrap_or_else(|| Node::new(NodeType::Document));
+        document.shrink();
+        self.within_limit()?;
+        Some(document)
     }
 
     // ---- the stack -------------------------------------------------------
@@ -357,14 +401,57 @@ impl<'s, 'o> Builder<'s, 'o> {
     }
 
     fn open(&mut self, node: Node<'s>) {
-        self.stack.push(node);
+        if !self.over {
+            self.cells += usize::from(is_cell(&node));
+            self.items += usize::from(node.node_type == NodeType::Item);
+            self.stack.push(node);
+            self.count(0);
+        }
+    }
+
+    /// Keep where the comment blocks of the run at `start` are, when comments
+    /// are nodes. `buffer` is what `events` were read from.
+    fn keep_comments(&mut self, buffer: &str, events: &[Spanned<'_>], start: usize) {
+        self.comments = if self.options.allow_comments {
+            comment_blocks(buffer, events)
+                .into_iter()
+                .map(|span| start + span.start..start + span.end)
+                .collect()
+        } else {
+            Vec::new()
+        };
+    }
+
+    /// Say on the document that the budget for reading again ran out before
+    /// the run was done, with `at`, the first byte that stayed as it was.
+    fn budget_exceeded(&mut self, at: usize) {
+        let location = self.locate(at..at + 1);
+        if let Some(document) = self.stack.first_mut() {
+            let error = ValidationError::reading_budget_exceeded().at(location);
+            document.errors.push(error);
+        }
+    }
+
+    /// `None` when the document has too many nodes, to end the parse.
+    fn within_limit(&self) -> Option<()> {
+        (!self.over).then_some(())
+    }
+
+    /// Count `attached` more nodes, and say whether the document may have
+    /// them. An open node counts too, for as long as it is on the stack.
+    fn count(&mut self, attached: usize) -> bool {
+        self.attached = self.attached.saturating_add(attached);
+        self.over |= self.attached.saturating_add(self.stack.len()) > self.limit;
+        !self.over
     }
 
     fn pop(&mut self) -> Node<'s> {
-        if self.stack.len() > 1 {
-            self.stack
-                .pop()
-                .unwrap_or_else(|| Node::new(NodeType::Node))
+        if self.stack.len() > 1
+            && let Some(node) = self.stack.pop()
+        {
+            self.cells -= usize::from(is_cell(&node));
+            self.items -= usize::from(node.node_type == NodeType::Item);
+            node
         } else {
             Node::new(NodeType::Node)
         }
@@ -376,10 +463,11 @@ impl<'s, 'o> Builder<'s, 'o> {
     /// children, which keeps a tag's ordinary content separable from its named
     /// regions. Upstream decides this when the node is created; here nodes are
     /// attached when they close, so the decision moves with them.
-    fn attach(&mut self, node: Node<'s>) {
-        if self.merge_text(&node) {
+    fn attach(&mut self, mut node: Node<'s>) {
+        if self.merge_text(&node) || !self.count(1) {
             return;
         }
+        node.shrink();
         if self.options.slots
             && node.tag.as_deref() == Some("slot")
             && let Some(Value::String(name)) = node.get("primary")
@@ -502,7 +590,9 @@ impl<'s, 'o> Builder<'s, 'o> {
                             paragraph.location = Some(self.locate(span));
                         }
                     }
+                    node.shrink();
                     paragraph.push(node);
+                    self.count(1);
                     self.attach(paragraph);
                     return;
                 }
@@ -692,6 +782,27 @@ impl<'s, 'o> Builder<'s, 'o> {
         self.skip_to = self.skip_to.max(tag.outer.end);
     }
 
+    /// Open a link or image, in an image if the one around it is.
+    fn open_link(&mut self, mut link: OpenLink) {
+        link.in_image |= self.in_image();
+        self.links.push(link);
+        self.link_just_opened = true;
+    }
+
+    /// Close the innermost link or image. Its text is text of the one around
+    /// it, too.
+    fn close_link(&mut self) -> Option<OpenLink> {
+        let link = self.links.pop()?;
+        if let Some(outer) = self.links.last_mut() {
+            outer.text_end = outer.text_end.max(link.text_end);
+        }
+        Some(link)
+    }
+
+    fn in_image(&self) -> bool {
+        self.links.last().is_some_and(|link| link.in_image)
+    }
+
     /// Put back the tags in a link's or an image's destination and title.
     ///
     /// The tokenizer built both from masked text. They follow the link text, so
@@ -701,7 +812,7 @@ impl<'s, 'o> Builder<'s, 'o> {
     /// The node is the innermost open link or image, which is not always the top
     /// of the stack: an inline tag left open in the link text is above it.
     fn restore_destination(&mut self, span: &Range<usize>, segmentation: &Segmentation) {
-        let link = self.links.pop();
+        let link = self.close_link();
         let text_end = link.as_ref().map_or(span.start, |link| link.text_end);
         let autolink = link.as_ref().is_some_and(|link| link.autolink);
         let after = if let Some(definition) = link.and_then(|link| link.definition) {
@@ -752,8 +863,7 @@ impl<'s, 'o> Builder<'s, 'o> {
     /// again as text, whole, and its content events are dropped.
     fn refuse_link(&mut self, span: &Range<usize>, segmentation: &Segmentation) {
         if self.slice(span).starts_with('<') {
-            self.links.push(OpenLink::refused(span.end));
-            self.link_just_opened = true;
+            self.open_link(OpenLink::refused(span.end));
             let text = unescape(self.slice(span));
             self.text(&text, span.clone(), &segmentation.tags);
             self.skip_to = self.skip_to.max(span.end);
@@ -765,8 +875,7 @@ impl<'s, 'o> Builder<'s, 'o> {
             1
         };
         let opening = span.start..(span.start + opening).min(span.end);
-        self.links.push(OpenLink::refused(opening.end));
-        self.link_just_opened = true;
+        self.open_link(OpenLink::refused(opening.end));
         self.push_source_text(opening);
     }
 
@@ -934,10 +1043,9 @@ impl<'s, 'o> Builder<'s, 'o> {
         if !matches!(
             event,
             Event::End(ContainerKind::Link | ContainerKind::Image)
-        ) {
-            for link in &mut self.links {
-                link.text_end = link.text_end.max(span.end);
-            }
+        ) && let Some(link) = self.links.last_mut()
+        {
+            link.text_end = link.text_end.max(span.end);
         }
         if !matches!(event, Event::Html(_)) {
             self.flush_html_block();
@@ -1097,8 +1205,13 @@ impl<'s, 'o> Builder<'s, 'o> {
 
     /// A paragraph of literal text, one text node per line, as markdown-it
     /// builds a paragraph from lines it does not parse as anything else.
-    /// `None` for no lines, which `paragraph_runs` never yields.
+    /// `None` for no lines, which `paragraph_runs` never yields, and past the
+    /// limit of nodes.
     fn literal_paragraph(&mut self, lines: &[Range<usize>]) -> Option<Node<'s>> {
+        // The `inline`, a text for each line, and a break between two.
+        if !self.count(2 * lines.len()) {
+            return None;
+        }
         let span = lines.first()?.start..lines.last()?.end;
         let mut paragraph = self.node(NodeType::Paragraph, span);
         let mut inline = Node::new(NodeType::Inline);
@@ -1114,6 +1227,7 @@ impl<'s, 'o> Builder<'s, 'o> {
             text.inline = true;
             inline.push(text);
         }
+        inline.shrink();
         paragraph.push(inline);
         Some(paragraph)
     }
@@ -1127,7 +1241,7 @@ impl<'s, 'o> Builder<'s, 'o> {
     /// any indentation past it. Line endings are `\n`, as markdown-it
     /// normalises them. The label ends at the first `]` after its text, read in
     /// the masked text, where no tag can hide one.
-    fn image_alt(&self, span: &Range<usize>, text_end: usize, masked: &str) -> Option<String> {
+    fn image_alt(&mut self, span: &Range<usize>, text_end: usize, masked: &str) -> Option<String> {
         let open = span.start + 2;
         if self.source.get(span.start..open) != Some("![") {
             return None;
@@ -1135,11 +1249,10 @@ impl<'s, 'o> Builder<'s, 'o> {
         let from = text_end.max(open);
         let close = from + masked.get(from..span.end)?.find(']')?;
         let label = self.source.get(open..close)?;
-        let column = self.continuation_column(open)?;
+        let label = self.unprefixed(label, open)?;
         // markdown-it's table rule unescapes a cell's `\|` before the image
         // rule reads the label.
         let in_cell = self.in_cell();
-        let label = unprefixed(label, column);
         let mut alt = String::with_capacity(label.len());
         let mut characters = label.chars().peekable();
         while let Some(character) = characters.next() {
@@ -1155,26 +1268,35 @@ impl<'s, 'o> Builder<'s, 'o> {
     /// Whether the node being built is in a table cell, where markdown-it's
     /// table rule has unescaped every `\|` before the inline rules read it.
     fn in_cell(&self) -> bool {
-        self.stack
-            .iter()
-            .any(|node| matches!(node.node_type, NodeType::Td | NodeType::Th))
+        self.cells > 0
     }
 
     /// How many columns of container prefix markdown-it strips from each line
     /// of the inline run being built after its first: `at` is where the run
     /// starts when none has.
-    fn continuation_column(&self, at: usize) -> Option<usize> {
+    fn continuation_column(&mut self, at: usize) -> Option<usize> {
         let run = self.inline_span.as_ref().map_or(at, |run| run.start);
+        if let Some((_, column)) = self.run_column.filter(|&(last, _)| last == run) {
+            return Some(column);
+        }
         let line_start = self
             .source
             .get(..run)
             .and_then(|head| head.rfind(['\n', '\r']))
             .map_or(0, |at| at + 1);
-        let in_item = self
-            .stack
-            .iter()
-            .any(|node| node.node_type == NodeType::Item);
-        Some(content_column(self.source.get(line_start..run)?, in_item))
+        let column = content_column(self.source.get(line_start..run)?, self.items > 0);
+        self.run_column = Some((run, column));
+        Some(column)
+    }
+
+    /// `text`, a part of the inline run being built, as the inline rules read
+    /// it ([`unprefixed`]). Only a text with a line break needs the column.
+    fn unprefixed<'t>(&mut self, text: &'t str, at: usize) -> Option<Cow<'t, str>> {
+        if !text.contains(LINE_BREAK) {
+            return Some(Cow::Borrowed(text));
+        }
+        let column = self.continuation_column(at)?;
+        Some(Cow::Owned(unprefixed(text, column)))
     }
 
     /// Whether raw HTML at `span` -- inline, or one line of a block -- stays
@@ -1213,8 +1335,7 @@ impl<'s, 'o> Builder<'s, 'o> {
     /// A comment block keeps them: its block rule reads the source.
     fn inline_comment(&mut self, span: &Range<usize>) -> Option<Node<'s>> {
         let inner = self.comment_body(span)?;
-        let column = self.continuation_column(span.start)?;
-        let mut content = unprefixed(inner, column).trim().to_string();
+        let mut content = self.unprefixed(inner, span.start)?.trim().to_string();
         if self.in_cell() {
             content = content.replace("\\|", "|");
         }
@@ -1230,29 +1351,35 @@ impl<'s, 'o> Builder<'s, 'o> {
     /// Build the text event at `at` as what a row comment ([`row_comment`])
     /// makes of it, and say whether it did: the comment the event opens, or
     /// the part of it past the comment that an earlier event opened, which
-    /// `end` holds the end of. A `\|` in the comment is a text event of its
+    /// `seen` holds the end of. A `\|` in the comment is a text event of its
     /// own, so the comment can run past the event that opens it.
-    fn row_text(&mut self, at: &RowText<'_>, end: &mut usize, segmentation: &Segmentation) -> bool {
+    fn row_text(
+        &mut self,
+        at: &RowText<'_>,
+        seen: &mut RowComments,
+        segmentation: &Segmentation,
+    ) -> bool {
         let RowText {
             text,
             buffer,
             run,
             span,
         } = *at;
-        if span.start < *end {
-            let rest = text.get(*end..span.end).unwrap_or("");
+        if span.start < seen.end {
+            let rest = text.get(seen.end..span.end).unwrap_or("");
             if !rest.is_empty() {
                 let event = Event::Text(Cow::Borrowed(rest));
-                self.event(&event, run + *end..run + *end + rest.len(), segmentation);
+                let start = run + seen.end;
+                self.event(&event, start..start + rest.len(), segmentation);
             }
             return true;
         }
-        let Some(close) = row_comment(text, buffer, span) else {
+        let Some(end) = row_comment(text, buffer, span, &mut seen.none_before) else {
             return false;
         };
-        let comment = run + span.start..run + span.start + close;
-        *end = span.start + close;
-        let rest = text.get((*end).min(span.end)..span.end).unwrap_or("");
+        seen.end = end;
+        let comment = run + span.start..run + end;
+        let rest = text.get(end.min(span.end)..span.end).unwrap_or("");
         self.row_comment(comment, rest, segmentation);
         true
     }
@@ -1367,8 +1494,7 @@ impl<'s, 'o> Builder<'s, 'o> {
             }
             Container::Link { destination, title } => {
                 let autolink = self.slice(&span).starts_with('<');
-                self.links.push(OpenLink::opened(span.start, autolink));
-                self.link_just_opened = true;
+                self.open_link(OpenLink::opened(span.start, autolink));
                 let mut node = self.node(NodeType::Link, span);
                 node.set("href", Value::String(destination.to_string()));
                 if !title.is_empty() {
@@ -1377,8 +1503,10 @@ impl<'s, 'o> Builder<'s, 'o> {
                 self.open(node);
             }
             Container::Image { destination, title } => {
-                self.links.push(OpenLink::opened(span.start, false));
-                self.link_just_opened = true;
+                self.open_link(OpenLink {
+                    in_image: true,
+                    ..OpenLink::opened(span.start, false)
+                });
                 let mut node = self.node(NodeType::Image, span);
                 node.set("alt", Value::String(String::new()));
                 node.set("src", Value::String(destination.to_string()));
@@ -1468,7 +1596,7 @@ impl<'s, 'o> Builder<'s, 'o> {
             {
                 // What follows the text -- `](`, the destination and the title
                 // -- is text too.
-                let text_end = self.links.pop().map_or(span.start, |link| link.text_end);
+                let text_end = self.close_link().map_or(span.start, |link| link.text_end);
                 let closing = text_end.min(span.end)..span.end;
                 let text = unescape(self.slice(&closing));
                 self.text(&text, closing, &segmentation.tags);
@@ -1485,7 +1613,8 @@ impl<'s, 'o> Builder<'s, 'o> {
                 self.restore_destination(&span, segmentation);
                 // Upstream treats an image as a leaf: its `alt` is the source
                 // of its label (#96), and its children are dropped -- an inline
-                // tag its label leaves open with them, which is above it.
+                // tag its label leaves open with them, which is above it, also
+                // when that is a slot.
                 if let Some(index) = self
                     .stack
                     .iter()
@@ -1497,11 +1626,16 @@ impl<'s, 'o> Builder<'s, 'o> {
                     }
                 }
                 let mut node = self.pop();
-                let alt = text_end
-                    .and_then(|text_end| self.image_alt(&span, text_end, &segmentation.masked))
-                    .unwrap_or_else(|| collect_text(&node));
+                // The image around this one drops it, so its `alt` is not
+                // copied out of the label of every level.
+                if !self.in_image() {
+                    let alt = text_end
+                        .and_then(|text_end| self.image_alt(&span, text_end, &segmentation.masked))
+                        .unwrap_or_else(|| collect_text(&node));
+                    node.set("alt", Value::String(alt));
+                }
                 node.children.clear();
-                node.set("alt", Value::String(alt));
+                node.slots.clear();
                 self.attach(node);
                 return;
             }
@@ -1846,8 +1980,13 @@ impl<'s, 'o> Builder<'s, 'o> {
     /// its line absorbs the newline before it, so `foo\n{% x /%}\nbar` yields
     /// `"foo\n"`, the tag, `"\nbar"` rather than an empty line either side.
     fn fence_children(&mut self, content: &str, base: usize) {
+        let mut ends = TagEnds::new(content);
         let mut cursor = 0;
         let mut pos = 0;
+        // The last newline before `pos`, looked for up to `searched`, and the
+        // first one after the last tag. Each part of a line is read once,
+        // however many tags the line has.
+        let (mut newline, mut searched, mut line_end) = (None, 0, 0);
         while pos < content.len() {
             if content
                 .get(pos..)
@@ -1856,20 +1995,26 @@ impl<'s, 'o> Builder<'s, 'o> {
                 pos += 1;
                 continue;
             }
-            let Some(end) = find_tag_end(content, pos) else {
+            let Some(end) = ends.find(pos) else {
                 pos += OPEN.len();
                 continue;
             };
             let outer = pos..end + CLOSE.len();
-            let line_end = content
-                .get(end..)
-                .and_then(|rest| rest.find('\n'))
-                .map_or(content.len(), |offset| end + offset);
-            let preceding_end = match content.get(..pos).and_then(|head| head.rfind('\n')) {
+            let find = |range: Range<usize>| content.get(range).unwrap_or("");
+            newline = find(searched..pos)
+                .rfind('\n')
+                .map(|offset| searched + offset)
+                .or(newline);
+            searched = pos;
+            if line_end < end {
+                line_end = find(end..content.len())
+                    .find('\n')
+                    .map_or(content.len(), |offset| end + offset);
+            }
+            let preceding_end = match newline {
                 Some(line_start)
-                    if content.get(line_start..line_end).is_some_and(|line| {
-                        line.trim() == content.get(outer.clone()).unwrap_or("")
-                    }) =>
+                    if find(line_start..pos).trim_end().is_empty()
+                        && find(outer.end..line_end).trim_start().is_empty() =>
                 {
                     line_start
                 }
@@ -1999,6 +2144,25 @@ fn list_marker(span: &str, ordered: bool) -> String {
         .chars()
         .find(|character| *character == '.' || *character == ')')
         .map_or_else(|| ".".to_string(), String::from)
+}
+
+/// The bytes that the parse of a source of `len` bytes may tokenize again, in
+/// all its runs together.
+///
+/// A run is tokenized again while a reading turns a setext heading or raw HTML
+/// into text, which can uncover the next one. Without a limit, 50 KB of `-`
+/// lines, each uncovered by the one before, take most of a minute. The limit
+/// is in bytes, so that a small document can take hundreds of readings: fences
+/// with an HTML line right before them need one each. A large document gets
+/// thirty of its own length, so the time stays linear in it.
+///
+/// Past the budget, the headings and the raw HTML that are left keep the
+/// tokenizer's reading: a heading node, and the literal text of
+/// [`Builder::flush_html_block`]. A fence that such HTML hides then opens where
+/// the next one closes, so what follows can swap code and text. The document
+/// says so with a `reading-budget-exceeded` error for each such run.
+pub(crate) fn reread_budget(len: usize) -> usize {
+    len.saturating_mul(30).max(10_000_000)
 }
 
 /// What ends a line: `\n`, `\r\n`, or a bare `\r`, as CommonMark has it.
@@ -2461,25 +2625,50 @@ struct RowText<'a> {
     span: &'a Range<usize>,
 }
 
-/// How far from the text at `span` the comment it opens with runs, when
-/// that comment's `<` was rewritten in `buffer` to make the line a table row
+/// What [`Builder::row_text`] knows of the row comments of a run so far.
+#[derive(Default)]
+struct RowComments {
+    /// Where the last one ends.
+    end: usize,
+    /// No `<!--` before this offset opens one, so that many `<!--` in one row
+    /// don't each search it.
+    none_before: usize,
+}
+
+/// Where the comment that the text at `span` opens with ends, when that
+/// comment's `<` was rewritten in `buffer` to make the line a table row
 /// ([`rows_after_tables`]): `text` holds the comment there, the cell's text,
 /// where upstream's inline rule finds it as anywhere else.
 ///
 /// The comment ends in the cell, so no `|` but a `\|` is before its `-->`.
 /// The tokenizer reads a `\|` as a text event of its own, so the comment can
 /// run past the text at `span`.
-fn row_comment(text: &str, buffer: &str, span: &Range<usize>) -> Option<usize> {
+///
+/// `none_before` is [`RowComments::none_before`]: a cell or a row that ends
+/// before a `-->` ends there for each `<!--` in it.
+fn row_comment(
+    text: &str,
+    buffer: &str,
+    span: &Range<usize>,
+    none_before: &mut usize,
+) -> Option<usize> {
     let original = text.get(span.start..)?;
-    if !original.starts_with("<!--") || buffer.get(span.start..=span.start) == Some("<") {
+    if span.start < *none_before
+        || !original.starts_with("<!--")
+        || buffer.get(span.start..=span.start) == Some("<")
+    {
         return None;
     }
-    let line = original.split(['\n', '\r']).next().unwrap_or_default();
-    let close = line.find("-->")?;
+    let line = original.split(LINE_BREAK).next().unwrap_or_default();
+    let close = line.find("-->");
     let bytes = line.as_bytes();
-    let cell_ends = (0..close)
-        .any(|at| bytes.get(at) == Some(&b'|') && (at == 0 || bytes.get(at - 1) != Some(&b'\\')));
-    (!cell_ends).then_some(close + 3)
+    let cell_end = (1..close.unwrap_or(0))
+        .find(|&at| bytes.get(at) == Some(&b'|') && bytes.get(at - 1) != Some(&b'\\'));
+    if let (Some(close), None) = (close, cell_end) {
+        return Some(span.start + close + 3);
+    }
+    *none_before = span.start + cell_end.unwrap_or(line.len());
+    None
 }
 
 /// What stays HTML when [`undo_html`] reads raw HTML as markdown.
@@ -2510,7 +2699,9 @@ struct Keeps<S, M> {
 /// - **A reference link's label is rewritten on both sides.** The tokenizer
 ///   matches a label to its definition by its text, so `[<b>]` and
 ///   `[<b>]: /u` have every `<` in the link and in the definition's label
-///   rewritten, or neither.
+///   rewritten, or neither. Past the budget of the nested labels, the `<` in
+///   a link are rewritten and those in its definition's label are not, so the
+///   reference stays text.
 fn undo_html<S, M>(
     setext: Option<String>,
     buffer: &str,
@@ -2535,7 +2726,7 @@ where
             .is_some_and(|span| span.start <= at)
     };
     // Every `<` in `span` but a mask's, a kept span's and a whole comment's.
-    let angles = |span: &Range<usize>, at: &mut Vec<usize>| {
+    let angles = |span: &Range<usize>, at: &mut BTreeSet<usize>| {
         let text = buffer.get(span.clone()).unwrap_or_default();
         let mut comment_end = span.start;
         // Once no `-->` follows, none follows a later `<` either.
@@ -2555,30 +2746,34 @@ where
             };
             match close {
                 Some(close) => comment_end = offset + close + 3,
-                None => at.push(offset),
+                None => {
+                    at.insert(offset);
+                }
             }
         }
     };
-    let mut at: Vec<usize> = Vec::new();
+    let mut at = BTreeSet::new();
     for span in &undone {
         angles(span, &mut at);
     }
     at.extend(rows.iter().copied());
-    at.sort_unstable();
-    at.dedup();
     if at.is_empty() {
         return setext;
     }
     let undone = at.clone();
+    // Each level of nested images reads its label again. Past this many bytes
+    // the rest stays as it is, so that many levels don't take quadratic time.
+    let mut left = 16 * buffer.len();
     for pair in events.windows(2) {
         if let [
             (Event::Start(Container::Link { .. } | Container::Image { .. }), link),
             (Event::LinkDefinition, definition),
         ] = pair
-            && undone
-                .get(undone.partition_point(|&offset| offset < link.start))
-                .is_some_and(|&offset| offset < link.end)
+            && link.len() <= left
+            && !link.is_empty()
+            && undone.range(link.clone()).next().is_some()
         {
+            left -= link.len();
             angles(link, &mut at);
             let label = definition.start..after_label(buffer, definition.clone()).start;
             angles(&label, &mut at);
@@ -2736,6 +2931,10 @@ fn safe_destination(destination: &str) -> bool {
         || ["gif", "png", "jpeg", "webp"]
             .iter()
             .any(|format| head.starts_with(&format!("data:image/{format};")))
+}
+
+fn is_cell(node: &Node<'_>) -> bool {
+    matches!(node.node_type, NodeType::Td | NodeType::Th)
 }
 
 /// Whether a container kind is inline.
