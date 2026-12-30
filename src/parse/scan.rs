@@ -192,6 +192,14 @@ mod tests {
                 .match_indices(OPEN)
                 .filter_map(|(open, _)| Some((open, find_tag_end(&content, open)?)))
                 .collect();
+            // Asked about each `{%` again and again, `TagEnds` reads enough to
+            // go over to the backward pass and its binary search.
+            let mut ends = TagEnds::new(&content);
+            for _ in 0..6 {
+                for (open, _) in content.match_indices(OPEN) {
+                    prop_assert_eq!(ends.find(open), find_tag_end(&content, open));
+                }
+            }
             let mut ends = all_tag_ends(&content);
             ends.reverse();
             prop_assert_eq!(ends, expected);

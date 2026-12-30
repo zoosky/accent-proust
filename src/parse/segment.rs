@@ -180,6 +180,7 @@ pub(crate) fn segment_with(
         source,
         ends: TagEnds::new(source),
         blank: BTreeMap::new(),
+        alone: None,
         masked: source.as_bytes().to_vec(),
         blocks: Vec::new(),
         tags: Vec::new(),
@@ -227,6 +228,9 @@ struct Scan<'s> {
     /// The last blank line found inside a tag, for each quote depth. Many
     /// `{%` before one blank line don't each look for it.
     blank: BTreeMap<usize, usize>,
+    /// The last `%}` whose line [`Scan::block_tag`] looked at, and whether
+    /// only whitespace follows it there. Many `{%` can share one `%}`.
+    alone: Option<(usize, bool)>,
     masked: Vec<u8>,
     blocks: Vec<Block>,
     tags: Vec<TagSpan>,
@@ -402,8 +406,11 @@ impl Scan<'_> {
 
         let outer_end = tag_end + CLOSE.len();
         let last = line_of(lines, index, outer_end);
-        let rest = self.source.get(outer_end..lines.get(last)?.end)?;
-        if !rest.trim().is_empty() {
+        if self.alone.is_none_or(|(end, _)| end != outer_end) {
+            let rest = self.source.get(outer_end..lines.get(last)?.end)?;
+            self.alone = Some((outer_end, rest.trim().is_empty()));
+        }
+        if self.alone != Some((outer_end, true)) {
             return None;
         }
 

@@ -183,7 +183,10 @@ pub struct NodeLimitExceeded;
 ///
 /// Bound the length of `source` too: the limit doesn't count the events of the
 /// tokenizer, or the text, the attributes, the errors, and the annotations
-/// that a node holds. They need up to about 200 bytes for each byte of source.
+/// that a node holds. They need up to about 200 bytes for each byte of source,
+/// and one thing doesn't depend on the length: pulldown-cmark fills short table
+/// rows with empty cells, up to 262,144 of them in each run of Markdown between
+/// two tags. Those are nodes, but their events come before the limit counts.
 ///
 /// ```
 /// # #[cfg(feature = "pulldown-cmark-tokenizer")] {
