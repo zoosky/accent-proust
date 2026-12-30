@@ -128,6 +128,10 @@ name = "conformance"
 required-features = ["pulldown-cmark-tokenizer"]
 
 [[test]]
+name = "node_limit"
+required-features = ["pulldown-cmark-tokenizer"]
+
+[[test]]
 name = "parser"
 required-features = ["pulldown-cmark-tokenizer"]
 

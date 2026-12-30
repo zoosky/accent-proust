@@ -6,6 +6,20 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`parse::parse_within` parses into a limited number of nodes.** It stops at
+  the first node past the limit with `NodeLimitExceeded`, before the tree uses
+  the memory. The limit is a counter that the parse takes its nodes from, so
+  one counter bounds several parses together. `parse` and `parse_with` have no
+  limit, as before.
+
+### Changed
+
+- **The syntax tree needs about a third of the memory.** 1 MB of one-letter
+  paragraphs took 1,353 MB and takes 452 MB. A node kept room for four
+  children and three attributes when it had one.
+
 ## [0.13.1] - 2026-11-15
 
 ### Fixed

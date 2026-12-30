@@ -123,6 +123,13 @@ pub(crate) struct Builder<'s, 'o> {
     options: &'o ParseOptions<'s>,
     /// Open nodes, innermost last. Never empty: the document is at the bottom.
     stack: Vec<Node<'s>>,
+    /// How many nodes the document may have.
+    limit: usize,
+    /// How many nodes are attached to another one.
+    attached: usize,
+    /// Whether the document has more than `limit` nodes. From then on no node
+    /// is kept, and [`Builder::run`] ends.
+    over: bool,
     /// Index in [`Builder::stack`] of the block that owns the open inline run.
     ///
     /// Upstream threads this through `handleToken` as `inlineParent`. It is what
@@ -174,12 +181,20 @@ pub(crate) struct Builder<'s, 'o> {
 }
 
 impl<'s, 'o> Builder<'s, 'o> {
-    pub(crate) fn new(source: &'s str, options: &'o ParseOptions<'s>) -> Builder<'s, 'o> {
+    pub(crate) fn new(
+        source: &'s str,
+        options: &'o ParseOptions<'s>,
+        limit: usize,
+    ) -> Builder<'s, 'o> {
         Builder {
             source,
             lines: Lines::new(source),
             options,
             stack: vec![Node::new(NodeType::Document)],
+            limit,
+            attached: 0,
+            // The document itself is a node.
+            over: limit == 0,
             inline_parent: None,
             inline_span: None,
             fence: None,
@@ -198,7 +213,8 @@ impl<'s, 'o> Builder<'s, 'o> {
         }
     }
 
-    /// Walk the segmentation and produce the document node.
+    /// Walk the segmentation and produce the document node and the number of
+    /// nodes in it, or `None` at the first node past the limit.
     ///
     /// When a comment block the segmenter put on one line is not one HTML
     /// block line to the tokenizer, where its `<!--` is goes in `misplaced`,
@@ -213,7 +229,7 @@ impl<'s, 'o> Builder<'s, 'o> {
         segmentation: &Segmentation,
         tokenizer: &dyn Tokenizer,
         misplaced: &mut Vec<usize>,
-    ) -> Node<'s> {
+    ) -> Option<(Node<'s>, usize)> {
         for block in &segmentation.blocks {
             match block {
                 Block::Markdown(range) => {
@@ -277,6 +293,7 @@ impl<'s, 'o> Builder<'s, 'o> {
                     };
                     let mut row_comment_end = 0;
                     for (event, span) in events {
+                        self.within_limit()?;
                         if self.options.allow_comments
                             && let Some(buffer) = &rewritten
                             && let Event::Text(_) = event
@@ -318,12 +335,13 @@ impl<'s, 'o> Builder<'s, 'o> {
                     self.tag(span, false);
                 }
             }
+            self.within_limit()?;
         }
         self.finish()
     }
 
     /// Close every node still open, marking each as missing its closing tag.
-    fn finish(mut self) -> Node<'s> {
+    fn finish(mut self) -> Option<(Node<'s>, usize)> {
         self.flush_html_block();
         self.close_inline();
         while self.stack.len() > 1 {
@@ -332,9 +350,13 @@ impl<'s, 'o> Builder<'s, 'o> {
             node.errors.push(ValidationError::missing_closing(&name));
             self.attach(node);
         }
-        self.stack
+        let mut document = self
+            .stack
             .pop()
-            .unwrap_or_else(|| Node::new(NodeType::Document))
+            .unwrap_or_else(|| Node::new(NodeType::Document));
+        document.shrink();
+        self.within_limit()?;
+        Some((document, self.attached + 1))
     }
 
     // ---- the stack -------------------------------------------------------
@@ -357,7 +379,23 @@ impl<'s, 'o> Builder<'s, 'o> {
     }
 
     fn open(&mut self, node: Node<'s>) {
-        self.stack.push(node);
+        if !self.over {
+            self.stack.push(node);
+            self.count(0);
+        }
+    }
+
+    /// `None` when the document has too many nodes, to end the parse.
+    fn within_limit(&self) -> Option<()> {
+        (!self.over).then_some(())
+    }
+
+    /// Count `attached` more nodes, and say whether the document may have
+    /// them. An open node counts too, for as long as it is on the stack.
+    fn count(&mut self, attached: usize) -> bool {
+        self.attached = self.attached.saturating_add(attached);
+        self.over |= self.attached.saturating_add(self.stack.len()) > self.limit;
+        !self.over
     }
 
     fn pop(&mut self) -> Node<'s> {
@@ -376,10 +414,11 @@ impl<'s, 'o> Builder<'s, 'o> {
     /// children, which keeps a tag's ordinary content separable from its named
     /// regions. Upstream decides this when the node is created; here nodes are
     /// attached when they close, so the decision moves with them.
-    fn attach(&mut self, node: Node<'s>) {
-        if self.merge_text(&node) {
+    fn attach(&mut self, mut node: Node<'s>) {
+        if self.merge_text(&node) || !self.count(1) {
             return;
         }
+        node.shrink();
         if self.options.slots
             && node.tag.as_deref() == Some("slot")
             && let Some(Value::String(name)) = node.get("primary")
@@ -502,7 +541,9 @@ impl<'s, 'o> Builder<'s, 'o> {
                             paragraph.location = Some(self.locate(span));
                         }
                     }
+                    node.shrink();
                     paragraph.push(node);
+                    self.count(1);
                     self.attach(paragraph);
                     return;
                 }
@@ -1097,8 +1138,13 @@ impl<'s, 'o> Builder<'s, 'o> {
 
     /// A paragraph of literal text, one text node per line, as markdown-it
     /// builds a paragraph from lines it does not parse as anything else.
-    /// `None` for no lines, which `paragraph_runs` never yields.
+    /// `None` for no lines, which `paragraph_runs` never yields, and past the
+    /// limit of nodes.
     fn literal_paragraph(&mut self, lines: &[Range<usize>]) -> Option<Node<'s>> {
+        // The `inline`, a text for each line, and a break between two.
+        if !self.count(2 * lines.len()) {
+            return None;
+        }
         let span = lines.first()?.start..lines.last()?.end;
         let mut paragraph = self.node(NodeType::Paragraph, span);
         let mut inline = Node::new(NodeType::Inline);
