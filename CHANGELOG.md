@@ -6,6 +6,52 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-30
+
+### Added
+
+- **`parse::parse_within` parses into a limited number of nodes.** It stops
+  when it has built more nodes than the limit, with `NodeLimitExceeded`, before
+  the tree uses the memory. The limit is a counter that the parse takes the
+  nodes of the tree from, so one counter bounds several parses together.
+  `parse` and `parse_with` have no limit, as before.
+- **A `reading-budget-exceeded` error says when a part of a document can be read
+  wrong**, because the parser reached the limit below. `validate_tree` gives it,
+  and the document node holds it in `errors`. `transform` and the renderers
+  don't report it. `accent-proust fmt` refuses such a document, and the `format`
+  of the WebAssembly package returns it unchanged.
+
+### Changed
+
+- **The syntax tree needs less memory.** A node kept room for four children and
+  three attributes when it had one. 1 MB of one-letter paragraphs, a bad case,
+  took 1,353 MB and takes 452 MB.
+- **A document has a budget for reading its Markdown again.** Each setext
+  heading or raw HTML that is read as text can uncover the next one, and the run
+  of Markdown is read again. All runs share thirty times the bytes of the
+  source, and at least 10 MB. Past the budget the rest stays a heading, or
+  literal text, and a code fence after such HTML can be read differently: code
+  and text can swap (`DIVERGENCES.md` entry 11).
+
+### Security
+
+- **Many small documents no longer block the parser for seconds.** In every
+  earlier release, a small text could block a host that parses untrusted
+  documents, in the parser or in `validate_tree`. The time grew with the square
+  of the text; one text of 200 KB took 14 seconds, and one of 50 KB took 45 from
+  0.13.0. For the cases found it now grows with the length.
+  One case stays: the Markdown tokenizer takes quadratic time for some deeply
+  nested input, and a repeated read multiplies that time, so a small document of
+  that kind can still take seconds. Bound the length of untrusted text, and the
+  time that you give a parse.
+
+### Fixed
+
+- **A `{% slot %}` in the label of an image is not in the tree**, as upstream:
+  the label is the `alt` text. The image kept it as a slot.
+- **Setext headings are text in a document with bare `\r` line breaks too.** Such
+  a document was read again only once, so some of them stayed headings.
+
 ## [0.13.1] - 2026-11-15
 
 ### Fixed
@@ -462,7 +508,8 @@ crate builds on pulldown-cmark.
 - **MSRV 1.96** for the library, normalised across the Accent crates, on Rust
   edition 2024.
 
-[Unreleased]: https://github.com/zoosky/accent-proust/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/zoosky/accent-proust/compare/v0.13.2...HEAD
+[0.13.2]: https://github.com/zoosky/accent-proust/compare/v0.13.1...v0.13.2
 [0.13.1]: https://github.com/zoosky/accent-proust/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/zoosky/accent-proust/compare/v0.12.4...v0.13.0
 [0.12.4]: https://github.com/zoosky/accent-proust/compare/v0.12.3...v0.12.4

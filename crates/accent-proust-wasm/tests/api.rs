@@ -165,3 +165,11 @@ fn a_deep_document_does_not_trap() {
     assert_eq!(tree.length(), 1);
     assert_eq!(render_html(&source).matches("<blockquote>").count(), 200);
 }
+
+/// Past the reading budget the tree is not what the author wrote, so there is
+/// no canonical form of the source to give.
+#[wasm_bindgen_test]
+fn format_returns_a_document_past_the_reading_budget_unchanged() {
+    let source = format!("#    a\n\nb\n{}", "-\n".repeat(3000));
+    assert_eq!(format(&source), source);
+}
