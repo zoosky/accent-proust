@@ -820,6 +820,139 @@ fn nested_inline_html_is_read_in_linear_time() {
     assert_eq!(document.children.len(), 1);
 }
 
+/// `parse` of `source` with comments on, which has to end in 5 seconds.
+fn parse_in_time(name: &str, source: &str) {
+    use accent_proust::parse::{ParseOptions, PulldownTokenizer, parse_with};
+
+    let options = ParseOptions::new().allow_comments(true);
+    let started = std::time::Instant::now();
+    let document = parse_with(source, &PulldownTokenizer::new(), &options);
+    let took = started.elapsed();
+    assert!(took.as_secs() < 5, "{name:?} took {took:?}");
+    assert_ne!(document.children, []);
+}
+
+/// Each `{%` that is no tag, or each tag of one line, used to search the rest
+/// of the text again. 200 KB took from half a second to 14 seconds in a
+/// release build.
+#[test]
+fn many_tags_are_read_in_linear_time() {
+    let fence = "```text {% process=true %}\n";
+    let spaces = format!("\n%}}{}x\n", " ".repeat(200_000));
+    for (size, head, one, tail) in [
+        (200_000, "", "{% ", "\n"),
+        (200_000, "", "{% \"", "\n"),
+        (200_000, "", "{% \\\"", "\n"),
+        (200_000, "", "- {% a\n", ""),
+        // Closed, but a blank line or the text after the `%}` refuses each one.
+        (200_000, "", "{% a\n\n", "%} x\n"),
+        (200_000, "", "{% a\n", "\n%} x\n"),
+        (200_000, "", "{% a\n", &spaces),
+        (200_000, fence, "{% ", "\n```\n"),
+        // The fastest of the old searches, so it needs more tags.
+        (1_600_000, fence, "{% $a %}", "\n```\n"),
+    ] {
+        parse_in_time(
+            one,
+            &format!("{head}{}{tail}", one.repeat(size / one.len())),
+        );
+    }
+}
+
+/// Each level or each node used to read its line, its label, or the open nodes
+/// again.
+#[test]
+fn deep_nests_and_long_lines_are_read_in_linear_time() {
+    const SIZE: usize = 100_000;
+    let many = |one: &str| one.repeat(SIZE / one.len());
+    let nested = |open: &str, close: &str| {
+        let levels = SIZE / (open.len() + close.len());
+        format!("{}a{}\n", open.repeat(levels), close.repeat(levels))
+    };
+    let row = |cell: &str| {
+        let cells = SIZE / cell.len();
+        format!("{}|\n{}|\n", cell.repeat(cells), "|-".repeat(cells))
+    };
+    for (name, source) in [
+        ("nested images", nested("![", "](b)")),
+        ("nested references", nested("![<b>", "][r]") + "\n[r]: /u\n"),
+        ("code in quotes", many("> ") + &many("`a` ")),
+        ("images in quotes", many("> ") + &many("![a](b) ")),
+        ("a row of images", row("|![a](b)")),
+        (
+            "a row of `<!--`",
+            format!("|a|\n|-|\n<!-- {}\n", many("&amp;<!--")),
+        ),
+        // Each of these uncovers the next one, for one more tokenization.
+        ("underlines", format!("a\n{}", "-\n".repeat(10_000))),
+        (
+            "fences",
+            format!("<div>\n```\n\n{}", "```\n<div>\n```\n\n".repeat(4_000)),
+        ),
+    ] {
+        parse_in_time(name, &source);
+    }
+}
+
+/// An image in an image is dropped with the label, but its text still counts
+/// for where the label of the outer one ends.
+#[test]
+fn an_image_in_an_image_is_part_of_the_label() {
+    let document = parse("![a ![b `]` {% $x %}](c)](d) ![e](f)\n");
+    let inline = at(&document, &[0, 0]);
+    let alts: Vec<String> = inline
+        .children
+        .iter()
+        .filter(|child| child.node_type == NodeType::Image)
+        .map(|child| attribute(child, "alt"))
+        .collect();
+    assert_eq!(alts, [r#""a ![b `]` {% $x %}](c)""#, r#""e""#]);
+}
+
+#[test]
+fn a_slot_in_the_label_of_an_image_is_dropped() {
+    use accent_proust::parse::{ParseOptions, PulldownTokenizer, parse_with};
+
+    let source = "![{% slot \"s\" %}![b](c)](d)\n";
+    let options = ParseOptions::new().slots(true);
+    let document = parse_with(source, &PulldownTokenizer::new(), &options);
+    let image = at(&document, &[0, 0, 0]);
+    assert_eq!(attribute(image, "alt"), r#""{% slot \"s\" %}![b](c)""#);
+    assert!(image.slots.is_empty());
+}
+
+/// Only a tag alone on its line takes the newline before it.
+#[test]
+fn a_processed_fence_keeps_the_lines_around_its_tags() {
+    let source =
+        "```text {% process=true %}\na {% x /%} {% y /%}\n  {% x /%} \n{% y /%}{% x /%}\nb\n```\n";
+    let document = parse(source);
+    let parts: Vec<String> = at(&document, &[0])
+        .children
+        .iter()
+        .map(|child| {
+            child
+                .tag
+                .clone()
+                .unwrap_or_else(|| attribute(child, "content"))
+        })
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            r#""a ""#,
+            "x",
+            r#"" ""#,
+            "y",
+            "x",
+            r#"" \n""#,
+            "y",
+            "x",
+            r#""\nb\n""#,
+        ]
+    );
+}
+
 /// A comment stays a comment when comments are nodes, and is text otherwise.
 #[test]
 fn an_inline_comment_is_a_node_only_when_comments_are() {

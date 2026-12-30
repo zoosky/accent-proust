@@ -605,7 +605,19 @@ impl<'a> Node<'a> {
 
     /// Appends a child.
     pub fn push(&mut self, node: Node<'a>) {
+        // Most nodes have one child, and a `Vec` starts with room for four.
+        if self.children.is_empty() {
+            self.children.reserve_exact(1);
+        }
         self.children.push(node);
+    }
+
+    /// Give back the room that this node's lists have and do not use.
+    pub(crate) fn shrink(&mut self) {
+        self.children.shrink_to_fit();
+        self.errors.shrink_to_fit();
+        self.annotations.shrink_to_fit();
+        self.annotation_locations.shrink_to_fit();
     }
 
     /// Sets an attribute, in authored order.
@@ -614,6 +626,10 @@ impl<'a> Node<'a> {
     /// is what JavaScript object assignment does and therefore what upstream's
     /// output order is.
     pub fn set(&mut self, name: impl Into<String>, value: Value) {
+        // Most nodes have one attribute, and a map starts with room for three.
+        if self.attributes.is_empty() {
+            self.attributes.reserve_exact(1);
+        }
         self.attributes.insert(name.into(), value);
     }
 

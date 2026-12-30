@@ -11,8 +11,9 @@
 //! [`ValidationError::id`] is the part external tooling binds to, so it is
 //! copied from upstream verbatim and renaming one is itself a divergence
 //! (`DIVERGENCES.md`, rule 2). The ids this module's constructors produce are
-//! the five the parser can raise; the validator adds its own with the same
-//! rule.
+//! the ones the parser can raise; the validator adds its own with the same
+//! rule. One of them, `reading-budget-exceeded`, is this crate's own, for a
+//! limit that upstream does not have (`DIVERGENCES.md` entry 11).
 //!
 //! # Errors are not failures
 //!
@@ -124,6 +125,20 @@ impl<'a> ValidationError<'a> {
             "missing-closing",
             ErrorLevel::Critical,
             format!("Node '{name}' is missing closing"),
+        )
+    }
+
+    /// `reading-budget-exceeded`: the parser stopped reading a part of the
+    /// document again, so what follows in that part can be read wrong.
+    ///
+    /// Upstream has no such limit, and so no such id.
+    #[must_use]
+    pub fn reading_budget_exceeded() -> Self {
+        Self::new(
+            "reading-budget-exceeded",
+            ErrorLevel::Error,
+            "The parser reached its limit, so the rest of this part can be read wrong. \
+             A blank line after an HTML line, or a language on the code fence, helps.",
         )
     }
 

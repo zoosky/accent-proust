@@ -61,6 +61,9 @@ use crate::validate::{Config, Schema, SchemaAttribute, ValidationType};
 /// A later stage that builds a scalar whose depth follows the document rather
 /// than the grammar invalidates that, and needs to say so rather than assume
 /// the bound still holds.
+///
+/// For the author of a hook: on a stack of 2 MiB a level has about 4 KiB, and
+/// the built-in path uses up to half of it.
 pub const MAX_TRANSFORM_DEPTH: usize = 512;
 
 thread_local! {

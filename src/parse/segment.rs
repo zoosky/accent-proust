@@ -68,9 +68,10 @@
 //! upstream's corpus does (`DIVERGENCES.md` entry 13), and leaves the tag
 //! inline when text precedes it.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::parse::scan::{CLOSE, OPEN, find_tag_end};
+use crate::parse::scan::{CLOSE, OPEN, TagEnds};
 
 /// The span of one `{% ... %}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,6 +178,9 @@ pub(crate) fn segment_with(
     let lines = line_ranges(source);
     let mut state = Scan {
         source,
+        ends: TagEnds::new(source),
+        blank: BTreeMap::new(),
+        alone: None,
         masked: source.as_bytes().to_vec(),
         blocks: Vec::new(),
         tags: Vec::new(),
@@ -220,6 +224,13 @@ struct Fence {
 
 struct Scan<'s> {
     source: &'s str,
+    ends: TagEnds<'s>,
+    /// The last blank line found inside a tag, for each quote depth. Many
+    /// `{%` before one blank line don't each look for it.
+    blank: BTreeMap<usize, usize>,
+    /// The last `%}` whose line [`Scan::block_tag`] looked at, and whether
+    /// only whitespace follows it there. Many `{%` can share one `%}`.
+    alone: Option<(usize, bool)>,
     masked: Vec<u8>,
     blocks: Vec<Block>,
     tags: Vec<TagSpan>,
@@ -374,7 +385,7 @@ impl Scan<'_> {
     /// containing a variable, not a block-level node, and the corpus fixes
     /// that.
     fn block_tag(
-        &self,
+        &mut self,
         lines: &[Range<usize>],
         index: usize,
         content_start: usize,
@@ -382,7 +393,7 @@ impl Scan<'_> {
         if !self.source.get(content_start..)?.starts_with(OPEN) {
             return None;
         }
-        let tag_end = find_tag_end(self.source, content_start)?;
+        let tag_end = self.ends.find(content_start)?;
         let inner = content_start + OPEN.len()..tag_end;
         if self
             .source
@@ -395,8 +406,11 @@ impl Scan<'_> {
 
         let outer_end = tag_end + CLOSE.len();
         let last = line_of(lines, index, outer_end);
-        let rest = self.source.get(outer_end..lines.get(last)?.end)?;
-        if !rest.trim().is_empty() {
+        if self.alone.is_none_or(|(end, _)| end != outer_end) {
+            let rest = self.source.get(outer_end..lines.get(last)?.end)?;
+            self.alone = Some((outer_end, rest.trim().is_empty()));
+        }
+        if self.alone != Some((outer_end, true)) {
             return None;
         }
 
@@ -449,7 +463,7 @@ impl Scan<'_> {
                 pos += 1;
                 continue;
             }
-            let Some(tag_end) = find_tag_end(self.source, pos) else {
+            let Some(tag_end) = self.ends.find(pos) else {
                 // An unclosed `{%` is ordinary text. Step past the delimiter so
                 // the scan cannot stall on it.
                 pos += OPEN.len();
@@ -479,16 +493,24 @@ impl Scan<'_> {
 
     /// Whether a line between the tag's first and last is blank once its
     /// container markers are set aside.
-    fn spans_blank_line(&self, lines: &[Range<usize>], span: &TagSpan, depth: usize) -> bool {
+    fn spans_blank_line(&mut self, lines: &[Range<usize>], span: &TagSpan, depth: usize) -> bool {
         let [first, end] = span.lines;
-        (first + 1..end.saturating_sub(1)).any(|index| {
+        let mut inside = first + 1..end.saturating_sub(1);
+        if let Some(&blank) = self.blank.get(&depth)
+            && blank > first
+        {
+            return inside.contains(&blank);
+        }
+        let blank = inside.find(|&index| {
             lines.get(index).is_some_and(|line| {
                 let (content, _) = continuation_prefix(self.source, line.clone(), depth);
                 self.source
                     .get(content..line.end)
                     .is_none_or(|rest| rest.trim().is_empty())
             })
-        })
+        });
+        self.blank.extend(blank.map(|blank| (depth, blank)));
+        blank.is_some()
     }
 
     /// Overwrite a tag's body with filler, and return the offsets of the quote
@@ -702,19 +724,17 @@ fn continuation_prefix(source: &str, line: Range<usize>, depth: usize) -> (usize
     (pos, markers)
 }
 
-/// The line index containing `offset`, searching forward from `from`.
+/// The line index containing `offset`, and `from` at the least.
 ///
 /// Forward-only because every caller already knows the line the span started
 /// on, and a span never runs backwards. Falls back to the last line for an
 /// offset past the end, which the scan does not produce but which costs
 /// nothing to survive.
 fn line_of(lines: &[Range<usize>], from: usize, offset: usize) -> usize {
-    for (index, line) in lines.iter().enumerate().skip(from) {
-        if offset <= line.end {
-            return index;
-        }
-    }
-    lines.len().saturating_sub(1).max(from)
+    lines
+        .partition_point(|line| line.end < offset)
+        .min(lines.len().saturating_sub(1))
+        .max(from)
 }
 
 /// Byte ranges of each line, newline excluded.
