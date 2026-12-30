@@ -122,6 +122,11 @@ fn bare_carriage_returns_end_lines() {
     );
     assert_eq!(outline(&parse("#a\r---\r")), paragraph_then_hr("#a"));
     assert_eq!(outline(&parse("#a\r\n---\r\n")), paragraph_then_hr("#a"));
+    // Each underline is uncovered by the one before it.
+    assert_eq!(
+        outline(&parse("a\r-\r-\r-\r")),
+        outline(&parse("a\n-\n-\n-\n"))
+    );
 }
 
 #[test]
@@ -254,5 +259,35 @@ fn a_control_character_the_author_wrote_is_kept() {
             "{source:?}:\n{tree}"
         );
         assert!(tree.contains("text content=\"===\""), "{source:?}:\n{tree}");
+    }
+}
+
+/// More underlines than the parser undoes, each uncovered by the one before:
+/// the rest stays a heading and a list, and the text of the lines is kept.
+#[test]
+fn underlines_past_the_limit_stay_as_the_tokenizer_reads_them() {
+    let drawn = outline(&parse(&format!("a\n{}", "-\n".repeat(150))));
+    assert_eq!(drawn.matches("heading level=2").count(), 1, "{drawn}");
+    assert_eq!(drawn.matches("text content=\"-\"").count(), 29, "{drawn}");
+    assert_eq!(drawn.matches("  item\n").count(), 120, "{drawn}");
+}
+
+/// Raw HTML that only the last reading uncovers is still text, and nothing in
+/// it is read as markdown. With one underline less, another reading does that.
+#[test]
+fn raw_html_left_after_the_last_reading_stays_text() {
+    for (html, drawn) in [
+        ("<!-- *x* -->", "<!-- *x* -->"),
+        ("<b c=\"*x*\">y", "<b c=\\\"*x*\\\">y"),
+    ] {
+        let at = |underlines| {
+            let source = format!("a\n{}      {html}\n", "-\n".repeat(underlines));
+            outline(&parse(&source))
+        };
+        let left = at(29);
+        let content = format!("text content=\"{drawn}\"");
+        assert!(left.contains(&content), "{left}");
+        assert!(!left.contains("em marker"), "{left}");
+        assert!(at(28).contains("em marker"), "{}", at(28));
     }
 }

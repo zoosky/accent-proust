@@ -311,8 +311,8 @@ exact trade entry 2 exists to refuse. Emulating half of it and calling it done
 would be worse than declaring it.
 
 The text after an undone underline can be a setext heading again, so a run of
-Markdown is tokenized again, at most 100 times. The headings left after that, in
-a run of a hundred `-` lines, stay headings.
+Markdown is tokenized again, at most 30 times. The headings left after that, in
+a run of thirty `-` lines, stay headings.
 
 **What it costs, exactly.** Nothing the corpus currently charges to this entry:
 the cases that indent content inside a tag are already annotated against

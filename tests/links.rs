@@ -13,7 +13,7 @@
 mod support;
 
 use accent_proust::ast::{Node, NodeType};
-use accent_proust::parse::{ParseOptions, PulldownTokenizer, parse_with};
+use accent_proust::parse::{ParseOptions, PulldownTokenizer, parse, parse_with};
 use support::dedent;
 
 fn parse_with_validation<'s>(source: &'s str, protocols: &[&str]) -> Node<'s> {
@@ -121,4 +121,27 @@ fn the_error_message_is_upstreams() {
         "The 'href' format cannot contain Markdoc tag or variable. \
          URLs must be static strings."
     );
+}
+
+/// The labels of nested images are read once each, up to a number of bytes.
+/// A reference past that keeps the `<` in its definition's label, so it no
+/// longer matches and stays text.
+#[test]
+fn a_reference_past_the_budget_of_nested_labels_stays_text() {
+    let long = format!("<i>{}", "x".repeat(900));
+    let source = |levels| {
+        format!(
+            "{}<b>{} [{long}]\n\n[<b>]: /u\n[{long}]: /v\n",
+            "![".repeat(levels),
+            "][<b>]".repeat(levels),
+        )
+    };
+    let links = |source: &str| {
+        parse(source)
+            .walk()
+            .filter(|node| node.node_type == NodeType::Link)
+            .count()
+    };
+    assert_eq!(links(&source(1)), 1);
+    assert_eq!(links(&source(120)), 0);
 }

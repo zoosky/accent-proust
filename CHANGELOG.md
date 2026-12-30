@@ -19,7 +19,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The syntax tree needs less memory.** A node kept room for four children and
   three attributes when it had one. 1 MB of one-letter paragraphs, a bad case,
   took 1,353 MB and takes 452 MB.
-- **A run of Markdown is tokenized at most 100 times.** Each setext heading or
+- **A run of Markdown is tokenized at most 30 times.** Each setext heading or
   raw HTML that is read as text can uncover the next one, and the run is read
   again. A document people write needs fewer than ten passes. Past the limit
   the rest stays a heading, or literal text (`DIVERGENCES.md` entry 11).
@@ -30,10 +30,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   release, a small text could block a host that parses untrusted documents:
   200 KB of `- {% a` lines took 14 seconds, and 50 KB of `-` lines took 45.
   Many `{%`, nested images, code spans and images in deep quotes, long table
-  rows, and many `<!--` in a row each read the same text again and again. The
-  200 KB now take 0.03 seconds. pulldown-cmark itself still takes quadratic
-  time for a paragraph with many lines in a deep nest, so bound the length of
-  untrusted text.
+  rows, and many `<!--` in a row each read the same text again and again.
+  After many tags that nothing closes, `validate_tree` took quadratic time
+  too. So did each image label over two lines from 0.13.0, and each inline
+  comment over two lines from 0.13.1. The 200 KB now take 0.03 seconds.
+  pulldown-cmark itself still takes quadratic time for a paragraph with many
+  lines in a deep nest, so bound the length of untrusted text.
 
 ### Fixed
 

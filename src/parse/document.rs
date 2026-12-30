@@ -179,6 +179,8 @@ pub(crate) struct Builder<'s, 'o> {
     links: Vec<OpenLink>,
     /// How many table cells are on the stack.
     cells: usize,
+    /// How many list items are on the stack.
+    items: usize,
     /// The last run [`Builder::continuation_column`] was asked about, and its
     /// answer.
     run_column: Option<(usize, usize)>,
@@ -221,6 +223,7 @@ impl<'s, 'o> Builder<'s, 'o> {
             skip_to: 0,
             links: Vec::new(),
             cells: 0,
+            items: 0,
             run_column: None,
             ends: Vec::new(),
             comments: Vec::new(),
@@ -395,6 +398,7 @@ impl<'s, 'o> Builder<'s, 'o> {
     fn open(&mut self, node: Node<'s>) {
         if !self.over {
             self.cells += usize::from(is_cell(&node));
+            self.items += usize::from(node.node_type == NodeType::Item);
             self.stack.push(node);
             self.count(0);
         }
@@ -418,6 +422,7 @@ impl<'s, 'o> Builder<'s, 'o> {
             && let Some(node) = self.stack.pop()
         {
             self.cells -= usize::from(is_cell(&node));
+            self.items -= usize::from(node.node_type == NodeType::Item);
             node
         } else {
             Node::new(NodeType::Node)
@@ -1251,11 +1256,7 @@ impl<'s, 'o> Builder<'s, 'o> {
             .get(..run)
             .and_then(|head| head.rfind(['\n', '\r']))
             .map_or(0, |at| at + 1);
-        let in_item = self
-            .stack
-            .iter()
-            .any(|node| node.node_type == NodeType::Item);
-        let column = content_column(self.source.get(line_start..run)?, in_item);
+        let column = content_column(self.source.get(line_start..run)?, self.items > 0);
         self.run_column = Some((run, column));
         Some(column)
     }
@@ -2119,11 +2120,13 @@ fn list_marker(span: &str, ordered: bool) -> String {
 
 /// How many times a run is tokenized at most. A text that people write needs
 /// fewer than ten passes. Each one reads the whole run, so without a limit
-/// 50 KB of `-` lines, each uncovered by the one before, take a minute.
+/// 50 KB of `-` lines, each uncovered by the one before, take a minute. The
+/// limit is the factor on the worst text: 1 MB takes about 2 seconds at 30,
+/// and 5 at 100.
 ///
 /// The headings and the raw HTML that are left keep the tokenizer's reading:
 /// a heading node, and the literal text of [`Builder::flush_html_block`].
-const MAX_PASSES: usize = 100;
+const MAX_PASSES: usize = 30;
 
 /// What ends a line: `\n`, `\r\n`, or a bare `\r`, as CommonMark has it.
 const LINE_BREAK: [char; 2] = ['\n', '\r'];
@@ -2659,7 +2662,9 @@ struct Keeps<S, M> {
 /// - **A reference link's label is rewritten on both sides.** The tokenizer
 ///   matches a label to its definition by its text, so `[<b>]` and
 ///   `[<b>]: /u` have every `<` in the link and in the definition's label
-///   rewritten, or neither.
+///   rewritten, or neither. Past the budget of the nested labels, the `<` in
+///   a link are rewritten and those in its definition's label are not, so the
+///   reference stays text.
 fn undo_html<S, M>(
     setext: Option<String>,
     buffer: &str,

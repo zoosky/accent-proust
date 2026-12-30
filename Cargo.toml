@@ -184,6 +184,10 @@ name = "parse_proptests"
 required-features = ["pulldown-cmark-tokenizer"]
 
 [[test]]
+name = "transform_depth"
+required-features = ["pulldown-cmark-tokenizer"]
+
+[[test]]
 name = "validator"
 required-features = ["pulldown-cmark-tokenizer"]
 
