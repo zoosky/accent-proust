@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-30
+
 ### Added
 
 - **`parse::parse_within` parses into a limited number of nodes.** It stops
@@ -13,29 +15,39 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the tree uses the memory. The limit is a counter that the parse takes the
   nodes of the tree from, so one counter bounds several parses together.
   `parse` and `parse_with` have no limit, as before.
+- **A `reading-budget-exceeded` error says when a part of a document can be read
+  wrong**, because the parser reached the limit below. `validate_tree` gives it,
+  and the document node holds it in `errors`. `transform` and the renderers
+  don't report it. `accent-proust fmt` refuses such a document, and the `format`
+  of the WebAssembly package returns it unchanged.
 
 ### Changed
 
 - **The syntax tree needs less memory.** A node kept room for four children and
   three attributes when it had one. 1 MB of one-letter paragraphs, a bad case,
   took 1,353 MB and takes 452 MB.
-- **A run of Markdown is tokenized at most 30 times.** Each setext heading or
-  raw HTML that is read as text can uncover the next one, and the run is read
-  again. A document people write needs fewer than ten passes. Past the limit
-  the rest stays a heading, or literal text (`DIVERGENCES.md` entry 11).
+- **A document has a budget for reading its Markdown again.** Each setext
+  heading or raw HTML that is read as text can uncover the next one, and the run
+  of Markdown is read again. All runs share thirty times the bytes of the
+  source, and at least 10 MB. Past the budget the rest stays a heading, or
+  literal text, and a code fence after such HTML can be read differently: code
+  and text can swap (`DIVERGENCES.md` entry 11).
 
 ### Security
 
-- **A small document no longer blocks the parser for seconds.** In every earlier
+- **Many small documents no longer block the parser for seconds.** In every earlier
   release, a small text could block a host that parses untrusted documents:
-  200 KB of `- {% a` lines took 14 seconds, and 50 KB of `-` lines took 45.
+  200 KB of `- {% a` lines took 14 seconds, and from 0.13.0, 50 KB of `-`
+  lines took 45.
   Many `{%`, nested images, code spans and images in deep quotes, long table
   rows, and many `<!--` in a row each read the same text again and again.
   After many tags that nothing closes, `validate_tree` took quadratic time
   too. So did each image label over two lines from 0.13.0, and each inline
   comment over two lines from 0.13.1. The 200 KB now take 0.03 seconds.
-  pulldown-cmark itself still takes quadratic time for a paragraph with many
-  lines in a deep nest, so bound the length of untrusted text.
+  One case stays: pulldown-cmark takes quadratic time for a paragraph with many
+  lines in a deep nest. A repeated read of such a nest multiplies that time, and
+  such a document of 50 KB can still take seconds. Bound the length of
+  untrusted text, and the time that you give a parse.
 
 ### Fixed
 
@@ -500,7 +512,8 @@ crate builds on pulldown-cmark.
 - **MSRV 1.96** for the library, normalised across the Accent crates, on Rust
   edition 2024.
 
-[Unreleased]: https://github.com/zoosky/accent-proust/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/zoosky/accent-proust/compare/v0.13.2...HEAD
+[0.13.2]: https://github.com/zoosky/accent-proust/compare/v0.13.1...v0.13.2
 [0.13.1]: https://github.com/zoosky/accent-proust/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/zoosky/accent-proust/compare/v0.12.4...v0.13.0
 [0.12.4]: https://github.com/zoosky/accent-proust/compare/v0.12.3...v0.12.4

@@ -246,6 +246,7 @@ impl<'s, 'o> Builder<'s, 'o> {
         segmentation: &Segmentation,
         tokenizer: &dyn Tokenizer,
         misplaced: &mut Vec<usize>,
+        budget: &mut usize,
     ) -> Option<Node<'s>> {
         for block in &segmentation.blocks {
             match block {
@@ -254,14 +255,15 @@ impl<'s, 'o> Builder<'s, 'o> {
                     // Each pass turns at least one underline-shaped line
                     // into one that is not, or one `<` of raw HTML into text,
                     // so they end. One underline can uncover the next, though,
-                    // so many need as many passes, up to the limit.
+                    // so many need as many passes, up to the budget.
                     let mut rewritten: Option<String> = None;
-                    let mut passes = MAX_PASSES;
                     let mut sentinels = None;
+                    // Where the first reading that the budget refused would
+                    // have changed the run.
+                    let mut left = None;
                     let events = loop {
                         let buffer = rewritten.as_deref().unwrap_or(text);
                         let events = tokenizer.tokenize(buffer);
-                        passes -= 1;
                         // Sentinels are picked once, and only for a run that
                         // has a heading or raw HTML to look at.
                         if sentinels.is_none()
@@ -291,23 +293,26 @@ impl<'s, 'o> Builder<'s, 'o> {
                             undo_html(setext, buffer, &events, sentinels, &keeps)
                         });
                         match next {
-                            Some(next) if passes > 0 => rewritten = Some(next),
-                            _ => break events,
+                            Some(next) if next.len() <= *budget => {
+                                *budget -= next.len();
+                                rewritten = Some(next);
+                            }
+                            Some(next) => {
+                                left = buffer.bytes().zip(next.bytes()).position(|(a, b)| a != b);
+                                break events;
+                            }
+                            None => break events,
                         }
                     };
                     misplaced.extend(misplaced_comments(&segmentation.comments, range, &events));
                     if !misplaced.is_empty() {
                         continue;
                     }
-                    self.comments = if self.options.allow_comments {
-                        let buffer = rewritten.as_deref().unwrap_or(text);
-                        comment_blocks(buffer, &events)
-                            .into_iter()
-                            .map(|span| range.start + span.start..range.start + span.end)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
+                    if let Some(at) = left {
+                        self.budget_exceeded(range.start + at);
+                    }
+                    let buffer = rewritten.as_deref().unwrap_or(text);
+                    self.keep_comments(buffer, &events, range.start);
                     let mut row_comments = RowComments::default();
                     for (event, span) in events {
                         self.within_limit()?;
@@ -401,6 +406,29 @@ impl<'s, 'o> Builder<'s, 'o> {
             self.items += usize::from(node.node_type == NodeType::Item);
             self.stack.push(node);
             self.count(0);
+        }
+    }
+
+    /// Keep where the comment blocks of the run at `start` are, when comments
+    /// are nodes. `buffer` is what `events` were read from.
+    fn keep_comments(&mut self, buffer: &str, events: &[Spanned<'_>], start: usize) {
+        self.comments = if self.options.allow_comments {
+            comment_blocks(buffer, events)
+                .into_iter()
+                .map(|span| start + span.start..start + span.end)
+                .collect()
+        } else {
+            Vec::new()
+        };
+    }
+
+    /// Say on the document that the budget for reading again ran out before
+    /// the run was done, with `at`, the first byte that stayed as it was.
+    fn budget_exceeded(&mut self, at: usize) {
+        let location = self.locate(at..at + 1);
+        if let Some(document) = self.stack.first_mut() {
+            let error = ValidationError::reading_budget_exceeded().at(location);
+            document.errors.push(error);
         }
     }
 
@@ -2118,15 +2146,24 @@ fn list_marker(span: &str, ordered: bool) -> String {
         .map_or_else(|| ".".to_string(), String::from)
 }
 
-/// How many times a run is tokenized at most. A text that people write needs
-/// fewer than ten passes. Each one reads the whole run, so without a limit
-/// 50 KB of `-` lines, each uncovered by the one before, take a minute. The
-/// limit is the factor on the worst text: 1 MB takes about 2 seconds at 30,
-/// and 5 at 100.
+/// The bytes that the parse of a source of `len` bytes may tokenize again, in
+/// all its runs together.
 ///
-/// The headings and the raw HTML that are left keep the tokenizer's reading:
-/// a heading node, and the literal text of [`Builder::flush_html_block`].
-const MAX_PASSES: usize = 30;
+/// A run is tokenized again while a reading turns a setext heading or raw HTML
+/// into text, which can uncover the next one. Without a limit, 50 KB of `-`
+/// lines, each uncovered by the one before, take most of a minute. The limit
+/// is in bytes, so that a small document can take hundreds of readings: fences
+/// with an HTML line right before them need one each. A large document gets
+/// thirty of its own length, so the time stays linear in it.
+///
+/// Past the budget, the headings and the raw HTML that are left keep the
+/// tokenizer's reading: a heading node, and the literal text of
+/// [`Builder::flush_html_block`]. A fence that such HTML hides then opens where
+/// the next one closes, so what follows can swap code and text. The document
+/// says so with a `reading-budget-exceeded` error for each such run.
+pub(crate) fn reread_budget(len: usize) -> usize {
+    len.saturating_mul(30).max(10_000_000)
+}
 
 /// What ends a line: `\n`, `\r\n`, or a bare `\r`, as CommonMark has it.
 const LINE_BREAK: [char; 2] = ['\n', '\r'];

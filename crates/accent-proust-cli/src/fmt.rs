@@ -40,6 +40,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use accent_proust::ast::ValidationError;
 use accent_proust::format::{FormatOptions, OrderedListMode, format_with};
 use accent_proust::parse;
 use clap::{Args, ValueEnum};
@@ -226,16 +227,34 @@ fn from_file(mode: Mode, options: &FormatOptions, path: &Path) -> Outcome {
     }
 }
 
+/// Parse `text` and print the tree, unless the parser reached its limit.
+///
+/// `None` has been reported. Past the limit, code and text in the tree can be
+/// swapped, so printing it would write that into the file.
+fn reprint(label: &str, text: &str, options: &FormatOptions) -> Option<String> {
+    let document = parse::parse(text);
+    let exceeded = ValidationError::reading_budget_exceeded().id;
+    if let Some(error) = document.errors.iter().find(|error| error.id == exceeded) {
+        let line = error.location.map_or(0, |location| location.start.line) + 1;
+        report(
+            &format!("{label}:{line}"),
+            &format!("{}[{}]: {}", error.level, error.id, error.message),
+        );
+        return None;
+    }
+    Some(format_with(&document, options))
+}
+
 /// Format `source` until it stops changing, or give up.
 ///
-/// `None` has been reported: the document is still changing after
-/// [`MAX_PASSES`], which is a formatter bug and not a document to keep
-/// chasing.
+/// `None` has been reported: the parser reached its limit ([`reprint`]), or
+/// the document is still changing after [`MAX_PASSES`], which is a formatter
+/// bug and not a document to keep chasing.
 fn settle(label: &str, source: &str, options: &FormatOptions) -> Option<Canonical> {
     let normalised = source.replace("\r\n", "\n");
-    let mut text = format_with(&parse::parse(&normalised), options);
+    let mut text = reprint(label, &normalised, options)?;
     for _ in 1..MAX_PASSES {
-        let again = format_with(&parse::parse(&text), options);
+        let again = reprint(label, &text, options)?;
         if again == text {
             let changed = text != source;
             return Some(Canonical { text, changed });

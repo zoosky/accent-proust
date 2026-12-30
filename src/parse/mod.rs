@@ -276,6 +276,8 @@ fn build<'s>(
 ) -> Option<Node<'s>> {
     let mut refused = Vec::new();
     let mut code = None;
+    // One for the parse, so that reading again for comments has no new one.
+    let mut budget = document::reread_budget(source.len());
     for _ in 0..COMMENT_PASSES {
         let spanning = segment::CommentLines::Except {
             refused: &refused,
@@ -287,6 +289,7 @@ fn build<'s>(
             &segmentation,
             tokenizer,
             &mut misplaced,
+            &mut budget,
         )?;
         if misplaced.is_empty() {
             return Some(built);
@@ -303,7 +306,12 @@ fn build<'s>(
         options.allow_comments,
         &segment::CommentLines::Never,
     );
-    document::Builder::new(source, options, limit).run(&segmentation, tokenizer, &mut Vec::new())
+    document::Builder::new(source, options, limit).run(
+        &segmentation,
+        tokenizer,
+        &mut Vec::new(),
+        &mut budget,
+    )
 }
 
 /// Where the tokenizer reads a code block when no comment block that spans

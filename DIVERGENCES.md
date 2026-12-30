@@ -311,8 +311,14 @@ exact trade entry 2 exists to refuse. Emulating half of it and calling it done
 would be worse than declaring it.
 
 The text after an undone underline can be a setext heading again, so a run of
-Markdown is tokenized again, at most 30 times. The headings left after that, in
-a run of thirty `-` lines, stay headings.
+Markdown is tokenized again, as is one with raw HTML. All runs of a document
+share a budget for that: thirty times the bytes of the source, and at least
+10 MB. Past it, the headings that are left stay headings, and the raw HTML that
+is left stays literal text. A code fence that such HTML hides then opens where
+the next one closes, so what follows can swap code and text. Each run that is
+left this way gives a `reading-budget-exceeded` error, level `error`, on the
+document node, at the first line that stayed as it was. The id is this crate's
+own, because upstream has no such limit.
 
 **What it costs, exactly.** Nothing the corpus currently charges to this entry:
 the cases that indent content inside a tag are already annotated against
