@@ -35,19 +35,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
-- **Many small documents no longer block the parser for seconds.** In every earlier
-  release, a small text could block a host that parses untrusted documents:
-  200 KB of `- {% a` lines took 14 seconds, and from 0.13.0, 50 KB of `-`
-  lines took 45.
-  Many `{%`, nested images, code spans and images in deep quotes, long table
-  rows, and many `<!--` in a row each read the same text again and again.
-  After many tags that nothing closes, `validate_tree` took quadratic time
-  too. So did each image label over two lines from 0.13.0, and each inline
-  comment over two lines from 0.13.1. The 200 KB now take 0.03 seconds.
-  One case stays: pulldown-cmark takes quadratic time for a paragraph with many
-  lines in a deep nest. A repeated read of such a nest multiplies that time, and
-  such a document of 50 KB can still take seconds. Bound the length of
-  untrusted text, and the time that you give a parse.
+- **Many small documents no longer block the parser for seconds.** In every
+  earlier release, a small text could block a host that parses untrusted
+  documents, in the parser or in `validate_tree`. The time grew with the square
+  of the text; one text of 200 KB took 14 seconds, and one of 50 KB took 45 from
+  0.13.0. For the cases found it now grows with the length.
+  One case stays: the Markdown tokenizer takes quadratic time for some deeply
+  nested input, and a repeated read multiplies that time, so a small document of
+  that kind can still take seconds. Bound the length of untrusted text, and the
+  time that you give a parse.
 
 ### Fixed
 
