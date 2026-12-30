@@ -8,17 +8,24 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **`parse::parse_within` parses into a limited number of nodes.** It stops at
-  the first node past the limit with `NodeLimitExceeded`, before the tree uses
-  the memory. The limit is a counter that the parse takes its nodes from, so
-  one counter bounds several parses together. `parse` and `parse_with` have no
-  limit, as before.
+- **`parse::parse_within` parses into a limited number of nodes.** It stops
+  when it has built more nodes than the limit, with `NodeLimitExceeded`, before
+  the tree uses the memory. The limit is a counter that the parse takes the
+  nodes of the tree from, so one counter bounds several parses together.
+  `parse` and `parse_with` have no limit, as before.
 
 ### Changed
 
-- **The syntax tree needs about a third of the memory.** 1 MB of one-letter
-  paragraphs took 1,353 MB and takes 452 MB. A node kept room for four
-  children and three attributes when it had one.
+- **The syntax tree needs less memory.** A node kept room for four children and
+  three attributes when it had one. 1 MB of one-letter paragraphs, a bad case,
+  took 1,353 MB and takes 452 MB.
+
+### Fixed
+
+- **Many `{%` in one text no longer take quadratic time.** Each one that was
+  not closed, or that a blank line or text after its `%}` refused, searched the
+  rest of the document again. So did each tag on one line of a fence with
+  `process=true`. 200 KB of them took up to 14 seconds and takes about 0.03.
 
 ## [0.13.1] - 2026-11-15
 

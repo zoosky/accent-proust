@@ -5,16 +5,19 @@
 
 use accent_proust::ast::Node;
 use accent_proust::parse::{
-    NodeLimitExceeded, ParseOptions, PulldownTokenizer, parse, parse_within,
+    NodeLimitExceeded, ParseOptions, PulldownTokenizer, parse_with, parse_within,
 };
 
 fn within<'s>(source: &'s str, nodes: &mut usize) -> Result<Node<'s>, NodeLimitExceeded> {
-    parse_within(
-        source,
-        &PulldownTokenizer::new(),
-        &ParseOptions::new(),
-        nodes,
-    )
+    parse_within(source, &PulldownTokenizer::new(), &options(), nodes)
+}
+
+fn options<'s>() -> ParseOptions<'s> {
+    ParseOptions::new().allow_comments(true).slots(true)
+}
+
+fn whole(source: &str) -> Node<'_> {
+    parse_with(source, &PulldownTokenizer::new(), &options())
 }
 
 fn count(node: &Node<'_>) -> usize {
@@ -43,23 +46,37 @@ const DOCUMENTS: &[&str] = &[
     "- {% a %}\n  in a tight item\n  {% /a %}\n",
     "{% open %}\n\n{% open %}\n\ntext {% open %}\n",
     "{% /closed %}\n",
+    "<!-- a\ncomment -->\n\ntext <!-- inline -->\n",
+    "{% a %}\n{% slot \"one\" %}\nx\n{% /slot %}\n{% /a %}\n",
+];
+
+/// The parse builds nodes here that are not in the tree, or the table rewrite
+/// adds some, so a limit of the size of the tree can refuse them.
+const REBUILT: &[&str] = &[
+    "![a *label*](/b.png)\n",
+    "{% table %}\n* a\n* b\n---\n* c\n* d\n{% /table %}\n",
+    "{% table %}\n---\n* c\n\nno row\n{% /table %}\n",
+    "{% a %}\n{% slot \"one\" %}\nx\n{% /slot %}\n{% slot \"one\" %}\ny\n{% /slot %}\n{% /a %}\n",
+    "- text\n  {% a /%}\n",
 ];
 
 #[test]
 fn the_count_is_the_number_of_nodes_in_the_tree() {
-    for source in DOCUMENTS {
+    for source in DOCUMENTS.iter().chain(REBUILT) {
         let mut nodes = 1000;
         let document = within(source, &mut nodes).expect("the document is small");
         assert_eq!(1000 - nodes, count(&document), "{source:?}");
-        assert_eq!(document, parse(source), "{source:?}");
+        assert_eq!(document, whole(source), "{source:?}");
     }
 }
 
 #[test]
 fn a_document_has_at_most_the_nodes_of_the_limit() {
-    for source in DOCUMENTS {
-        let size = count(&parse(source));
-        assert!(within(source, &mut size.clone()).is_ok(), "{source:?}");
+    for source in DOCUMENTS.iter().chain(REBUILT) {
+        let size = count(&whole(source));
+        if DOCUMENTS.contains(source) {
+            assert!(within(source, &mut size.clone()).is_ok(), "{source:?}");
+        }
         for limit in 0..size {
             let mut nodes = limit;
             assert!(within(source, &mut nodes).is_err(), "{limit}: {source:?}");
@@ -94,6 +111,6 @@ fn a_hostile_document_is_refused() {
         let source = one.repeat(20_000);
         let mut nodes = 1000;
         let refused = within(&source, &mut nodes).is_err();
-        assert_eq!(refused, count(&parse(&source)) > 1000, "{one:?}");
+        assert_eq!(refused, count(&whole(&source)) > 1000, "{one:?}");
     }
 }

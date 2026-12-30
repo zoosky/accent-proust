@@ -162,7 +162,7 @@ pub fn parse(source: &str) -> Node<'_> {
     parse_with(source, &PulldownTokenizer::new(), &ParseOptions::new())
 }
 
-/// The document has more nodes than [`parse_within`] may build.
+/// The document needs more nodes than [`parse_within`] may build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("the document has more nodes than the limit")]
 #[non_exhaustive]
@@ -176,10 +176,14 @@ pub struct NodeLimitExceeded;
 /// tree with this. One counter for several parses bounds them together; a host
 /// that drops a tree can add its nodes again.
 ///
-/// The parse stops at the first node past the limit, so the tree never has
-/// more. Bound the length of `source` too: the limit doesn't count the events
-/// of the tokenizer, or the text and the attributes that one node holds. They
-/// need up to about 200 bytes for each byte of source.
+/// The parse stops when it has built more nodes than the limit, so the tree
+/// never uses the memory. A few nodes that it builds aren't in the tree, for
+/// example the label of an image, which becomes the `alt` attribute. They
+/// count for the limit, but the parse doesn't take them from `nodes`.
+///
+/// Bound the length of `source` too: the limit doesn't count the events of the
+/// tokenizer, or the text, the attributes, the errors, and the annotations
+/// that a node holds. They need up to about 200 bytes for each byte of source.
 ///
 /// ```
 /// # #[cfg(feature = "pulldown-cmark-tokenizer")] {
@@ -196,18 +200,20 @@ pub struct NodeLimitExceeded;
 ///
 /// # Errors
 ///
-/// [`NodeLimitExceeded`] when the document has more nodes. `nodes` then stays
-/// as it was.
+/// [`NodeLimitExceeded`] when the parse builds more nodes. `nodes` then stays as
+/// it was.
 pub fn parse_within<'s>(
     source: &'s str,
     tokenizer: &dyn Tokenizer,
     options: &ParseOptions<'s>,
     nodes: &mut usize,
 ) -> Result<Node<'s>, NodeLimitExceeded> {
-    let (mut document, built) =
-        build(source, tokenizer, options, *nodes).ok_or(NodeLimitExceeded)?;
-    *nodes = nodes.saturating_sub(built);
+    let mut document = build(source, tokenizer, options, *nodes).ok_or(NodeLimitExceeded)?;
+    // The rewrite adds a few nodes to a table, and drops some.
     rewrite_tables(&mut document, options);
+    *nodes = nodes
+        .checked_sub(1 + document.walk().count())
+        .ok_or(NodeLimitExceeded)?;
     Ok(document)
 }
 
@@ -226,7 +232,7 @@ pub fn parse_with<'s>(
 ) -> Node<'s> {
     // Without a limit there is always a document.
     let mut document = build(source, tokenizer, options, usize::MAX)
-        .map_or_else(|| Node::new(NodeType::Document), |(document, _)| document);
+        .unwrap_or_else(|| Node::new(NodeType::Document));
     rewrite_tables(&mut document, options);
     document
 }
@@ -254,8 +260,9 @@ fn rewrite_tables(document: &mut Node<'_>, options: &ParseOptions<'_>) {
 /// before it. The bound keeps a document built to need more linear.
 const COMMENT_PASSES: usize = 4;
 
-/// Segment and build the document with at most `limit` nodes, refusing every comment block the
-/// tokenizer does not read as one HTML block line ([`CommentLines`]).
+/// Segment and build the document with at most `limit` nodes, refusing every
+/// comment block the tokenizer does not read as one HTML block line
+/// ([`CommentLines`]).
 ///
 /// [`CommentLines`]: segment::CommentLines
 fn build<'s>(
@@ -263,7 +270,7 @@ fn build<'s>(
     tokenizer: &dyn Tokenizer,
     options: &ParseOptions<'s>,
     limit: usize,
-) -> Option<(Node<'s>, usize)> {
+) -> Option<Node<'s>> {
     let mut refused = Vec::new();
     let mut code = None;
     for _ in 0..COMMENT_PASSES {

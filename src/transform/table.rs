@@ -117,6 +117,7 @@ fn rewrite(node: &mut Node<'_>, conditional_tags: &[&str]) {
             tbody.push(row);
         }
     }
+    tbody.shrink();
 
     // Upstream aliases the tag's attribute object onto the new table node
     // rather than moving it. Cloning is the closest Rust gets, and it keeps the

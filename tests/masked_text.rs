@@ -820,6 +820,67 @@ fn nested_inline_html_is_read_in_linear_time() {
     assert_eq!(document.children.len(), 1);
 }
 
+/// Each `{%` that is no tag, or each tag of one line, used to search the rest
+/// of the text again. 200 KB took from half a second to 14 seconds in a
+/// release build.
+#[test]
+fn many_tags_are_read_in_linear_time() {
+    let fence = "```text {% process=true %}\n";
+    for (head, one, tail) in [
+        ("", "{% ", "\n"),
+        ("", "{% \"", "\n"),
+        ("", "{% \\\"", "\n"),
+        ("", "- {% a\n", ""),
+        // Closed, but a blank line or the text after the `%}` refuses each one.
+        ("", "{% a\n\n", "%} x\n"),
+        ("", "{% a\n", "\n%} x\n"),
+        (fence, "{% ", "\n```\n"),
+        (fence, "{% $a %}", "\n```\n"),
+    ] {
+        let source = format!("{head}{}{tail}", one.repeat(200_000 / one.len()));
+        let started = std::time::Instant::now();
+        let document = parse(&source);
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "{head:?} {one:?} took {:?}",
+            started.elapsed()
+        );
+        assert_ne!(document.children, []);
+    }
+}
+
+/// Only a tag alone on its line takes the newline before it.
+#[test]
+fn a_processed_fence_keeps_the_lines_around_its_tags() {
+    let source =
+        "```text {% process=true %}\na {% x /%} {% y /%}\n  {% x /%} \n{% y /%}{% x /%}\nb\n```\n";
+    let document = parse(source);
+    let parts: Vec<String> = at(&document, &[0])
+        .children
+        .iter()
+        .map(|child| {
+            child
+                .tag
+                .clone()
+                .unwrap_or_else(|| attribute(child, "content"))
+        })
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            r#""a ""#,
+            "x",
+            r#"" ""#,
+            "y",
+            "x",
+            r#"" \n""#,
+            "y",
+            "x",
+            r#""\nb\n""#,
+        ]
+    );
+}
+
 /// A comment stays a comment when comments are nodes, and is text otherwise.
 #[test]
 fn an_inline_comment_is_a_node_only_when_comments_are() {

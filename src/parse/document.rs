@@ -50,7 +50,7 @@ use crate::ast::{AttributeLocation, Lines, Location, Node, NodeType, ValidationE
 use crate::grammar::{Attribute, AttributeSpan, TagItem, parse_tag_spanned};
 use crate::parse::ParseOptions;
 use crate::parse::annotate::annotate;
-use crate::parse::scan::{CLOSE, OPEN, contains_markdoc_tag_in_url, find_tag_end};
+use crate::parse::scan::{CLOSE, OPEN, TagEnds, contains_markdoc_tag_in_url, find_tag_end};
 use crate::parse::segment::{Block, Segmentation, TagSpan};
 use crate::parse::tokenizer::{Alignment, Container, ContainerKind, Event, Spanned, Tokenizer};
 
@@ -123,11 +123,12 @@ pub(crate) struct Builder<'s, 'o> {
     options: &'o ParseOptions<'s>,
     /// Open nodes, innermost last. Never empty: the document is at the bottom.
     stack: Vec<Node<'s>>,
-    /// How many nodes the document may have.
+    /// How many nodes the parse may build.
     limit: usize,
-    /// How many nodes are attached to another one.
+    /// How many nodes were attached to another one, also when a later step
+    /// took them out again.
     attached: usize,
-    /// Whether the document has more than `limit` nodes. From then on no node
+    /// Whether the parse built more than `limit` nodes. From then on no node
     /// is kept, and [`Builder::run`] ends.
     over: bool,
     /// Index in [`Builder::stack`] of the block that owns the open inline run.
@@ -213,8 +214,8 @@ impl<'s, 'o> Builder<'s, 'o> {
         }
     }
 
-    /// Walk the segmentation and produce the document node and the number of
-    /// nodes in it, or `None` at the first node past the limit.
+    /// Walk the segmentation and produce the document node, or `None` at the
+    /// first node past the limit.
     ///
     /// When a comment block the segmenter put on one line is not one HTML
     /// block line to the tokenizer, where its `<!--` is goes in `misplaced`,
@@ -229,7 +230,7 @@ impl<'s, 'o> Builder<'s, 'o> {
         segmentation: &Segmentation,
         tokenizer: &dyn Tokenizer,
         misplaced: &mut Vec<usize>,
-    ) -> Option<(Node<'s>, usize)> {
+    ) -> Option<Node<'s>> {
         for block in &segmentation.blocks {
             match block {
                 Block::Markdown(range) => {
@@ -341,7 +342,7 @@ impl<'s, 'o> Builder<'s, 'o> {
     }
 
     /// Close every node still open, marking each as missing its closing tag.
-    fn finish(mut self) -> Option<(Node<'s>, usize)> {
+    fn finish(mut self) -> Option<Node<'s>> {
         self.flush_html_block();
         self.close_inline();
         while self.stack.len() > 1 {
@@ -356,7 +357,7 @@ impl<'s, 'o> Builder<'s, 'o> {
             .unwrap_or_else(|| Node::new(NodeType::Document));
         document.shrink();
         self.within_limit()?;
-        Some((document, self.attached + 1))
+        Some(document)
     }
 
     // ---- the stack -------------------------------------------------------
@@ -1160,6 +1161,7 @@ impl<'s, 'o> Builder<'s, 'o> {
             text.inline = true;
             inline.push(text);
         }
+        inline.shrink();
         paragraph.push(inline);
         Some(paragraph)
     }
@@ -1892,8 +1894,13 @@ impl<'s, 'o> Builder<'s, 'o> {
     /// its line absorbs the newline before it, so `foo\n{% x /%}\nbar` yields
     /// `"foo\n"`, the tag, `"\nbar"` rather than an empty line either side.
     fn fence_children(&mut self, content: &str, base: usize) {
+        let mut ends = TagEnds::new(content);
         let mut cursor = 0;
         let mut pos = 0;
+        // The last newline before `pos`, looked for up to `searched`, and the
+        // first one after the last tag. Each part of a line is read once,
+        // however many tags the line has.
+        let (mut newline, mut searched, mut line_end) = (None, 0, 0);
         while pos < content.len() {
             if content
                 .get(pos..)
@@ -1902,20 +1909,26 @@ impl<'s, 'o> Builder<'s, 'o> {
                 pos += 1;
                 continue;
             }
-            let Some(end) = find_tag_end(content, pos) else {
+            let Some(end) = ends.find(pos) else {
                 pos += OPEN.len();
                 continue;
             };
             let outer = pos..end + CLOSE.len();
-            let line_end = content
-                .get(end..)
-                .and_then(|rest| rest.find('\n'))
-                .map_or(content.len(), |offset| end + offset);
-            let preceding_end = match content.get(..pos).and_then(|head| head.rfind('\n')) {
+            let find = |range: Range<usize>| content.get(range).unwrap_or("");
+            newline = find(searched..pos)
+                .rfind('\n')
+                .map(|offset| searched + offset)
+                .or(newline);
+            searched = pos;
+            if line_end < end {
+                line_end = find(end..content.len())
+                    .find('\n')
+                    .map_or(content.len(), |offset| end + offset);
+            }
+            let preceding_end = match newline {
                 Some(line_start)
-                    if content.get(line_start..line_end).is_some_and(|line| {
-                        line.trim() == content.get(outer.clone()).unwrap_or("")
-                    }) =>
+                    if find(line_start..pos).trim_end().is_empty()
+                        && find(outer.end..line_end).trim_start().is_empty() =>
                 {
                     line_start
                 }
