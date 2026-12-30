@@ -201,6 +201,9 @@ impl FormatOptions {
 /// );
 /// # }
 /// ```
+///
+/// A host that writes the result back must look at the errors of the tree
+/// first: with `reading-budget-exceeded`, code and text in it can be swapped.
 #[must_use]
 pub fn format(node: &Node<'_>) -> String {
     format_with(node, &FormatOptions::new())
