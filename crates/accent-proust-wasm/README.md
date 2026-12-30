@@ -144,6 +144,10 @@ Canonical Markdoc source. `format(format(s)) === format(s)`, and a formatted
 document parses to the document the original parsed to, so an editor can
 rewrite a buffer in place without losing anything.
 
+A source past the parser's reading budget comes back unchanged, because code and
+text in its tree can be swapped. `validate(source)` then gives
+`reading-budget-exceeded`.
+
 ## Your own tags
 
 The four functions above use Markdoc's built-in configuration, so a tag your

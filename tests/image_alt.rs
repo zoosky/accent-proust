@@ -84,3 +84,16 @@ fn the_alt_survives_formatting() {
         assert_eq!(format(&parse(&once)), once, "{source:?}");
     }
 }
+
+/// Bare indentation is the content indent of a list item only while the item
+/// is open, also with tags between the item and the label.
+#[test]
+fn a_label_loses_its_indentation_only_inside_an_item() {
+    for (source, expected) in [
+        ("- {% a %}\n  ![a\n  b](/i.png)\n  {% /a %}", "a\nb"),
+        ("- - x\n\n  ![a\n  b](/i.png)", "a\nb"),
+        ("- x\n\ny\n  ![a\n  b](/i.png)", "a\n  b"),
+    ] {
+        assert_eq!(alt(&parse(source)).as_deref(), Some(expected), "{source:?}");
+    }
+}

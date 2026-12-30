@@ -34,15 +34,15 @@
 //! passes here passes for upstream's reason rather than a convenient one. When
 //! the built-ins land, this function is deleted and they take its place.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
 
 use accent_proust::ast::{ErrorLevel, Node, NodeType, ValidationError, Value};
-use accent_proust::parse::parse;
+use accent_proust::parse::{ParseOptions, PulldownTokenizer, parse, parse_with};
 use accent_proust::validate::{
     AttributeType, Config, ConfigFunction, MapSchemaSource, RenderPolicy, Schema, SchemaAttribute,
-    ValidationType, Variables, validate_tree,
+    SchemaKey, SchemaSource, ValidationType, Variables, validate_tree, walk_with_parents,
 };
 
 /// The built-in node schemas these tests reach, standing in for upstream's.
@@ -856,4 +856,63 @@ fn parent_validation_with_function_validation_enabled() {
 
     let document = parse("{% foo %}{% bar %}this is a test{% /bar %}{% /foo %}");
     assert_eq!(errors(&document, &config), []);
+}
+
+/// One schema for every node, which records the parents its hook sees.
+struct Recorder(Schema);
+
+impl SchemaSource for Recorder {
+    fn find(&self, _key: SchemaKey<'_>) -> Option<&Schema> {
+        Some(&self.0)
+    }
+}
+
+/// A node and its parents, as addresses.
+type Seen = (usize, Vec<usize>);
+
+#[test]
+fn each_hook_sees_the_parents_the_walk_gives() {
+    let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let record = seen.clone();
+    let schema = Schema {
+        validate: Some(Arc::new(move |node: &Node<'_>, config: &Config<'_>| {
+            record.lock().expect("no hook panics").push((
+                std::ptr::from_ref(node).addr(),
+                config
+                    .validation
+                    .parents
+                    .iter()
+                    .map(|parent| std::ptr::from_ref(*parent).addr())
+                    .collect(),
+            ));
+            Vec::new()
+        })),
+        ..Schema::new()
+    };
+    // The path gets longer, stays the same, and gets shorter by one and by
+    // many levels, through slots and children.
+    let source = "{% a %}\n{% slot \"s\" %}\n> - *x* y\n{% /slot %}\n\n- {% b %}\n  c\n  \
+                  {% /b %}\n- d\n{% /a %}\n\ne **f _g_** h\n\n# i\n";
+    let document = parse_with(
+        source,
+        &PulldownTokenizer::new(),
+        &ParseOptions::new().slots(true),
+    );
+    let mut expected: Vec<Seen> = Vec::new();
+    walk_with_parents(&document, |node, parents| {
+        expected.push((
+            std::ptr::from_ref(node).addr(),
+            parents
+                .iter()
+                .map(|parent| std::ptr::from_ref(*parent).addr())
+                .collect(),
+        ));
+    });
+    let other = parse("z\n");
+    let mut config = Config::new().with_schemas(Arc::new(Recorder(schema)));
+    // What a caller left in the config is not part of any path.
+    config.validation.parents = vec![&other, &other, &other];
+    // The hook matters here, not the errors of a schema that declares nothing.
+    let _errors = validate_tree(&document, &config);
+    assert_eq!(*seen.lock().expect("no hook panics"), expected);
 }

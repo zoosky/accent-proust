@@ -709,9 +709,16 @@ where
 pub fn validate_tree<'a>(content: &'a Node<'a>, config: &Config<'a>) -> Vec<ValidateError<'a>> {
     let mut scoped = config.clone();
     let mut output = Vec::new();
+    scoped.validation.parents.clear();
     walk_with_parents(content, |node, parents| {
-        scoped.validation.parents.clear();
-        scoped.validation.parents.extend_from_slice(parents);
+        // In document order, a path is the start of the one before it, or that
+        // one and the node before. So only its last node can be new, and a copy
+        // of the whole path for each node would take quadratic time.
+        scoped
+            .validation
+            .parents
+            .truncate(parents.len().saturating_sub(1));
+        scoped.validation.parents.extend(parents.last().copied());
         for error in validator(node, &scoped) {
             output.push(to_validate_error(node, error));
         }

@@ -126,10 +126,18 @@ pub fn transform(source: &str) -> js_sys::Array {
 /// `format(format(s)) === format(s)`, and the document a formatted source
 /// parses to is the document the original parsed to, so an editor can rewrite
 /// a buffer in place without losing anything.
+///
+/// A source past the parser's reading budget comes back unchanged, because
+/// code and text in its tree can be swapped. [`validate`] then gives
+/// `reading-budget-exceeded`.
 #[wasm_bindgen(js_name = format)]
 #[must_use]
 pub fn format(source: &str) -> String {
     let document = accent_proust::parse::parse(source);
+    let exceeded = accent_proust::ast::ValidationError::reading_budget_exceeded().id;
+    if document.errors.iter().any(|error| error.id == exceeded) {
+        return source.to_owned();
+    }
     accent_proust::format::format(&document)
 }
 

@@ -65,6 +65,71 @@ pub fn find_tag_end(content: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// [`find_tag_end`] for every `{%` of one text, in linear time.
+///
+/// Each search can run to the end of the text and find nothing, or find a `%}`
+/// that the caller refuses. The next `{%` then searches the same text again,
+/// so 200 KB of unclosed tags took seconds. After the searches have read the
+/// text a few times over, the ends of all tags are computed in one pass.
+pub(crate) struct TagEnds<'s> {
+    content: &'s str,
+    /// How many bytes the searches have read.
+    read: usize,
+    /// Each closed `{%` and its end, the last one first.
+    ends: Option<Vec<(usize, usize)>>,
+}
+
+impl<'s> TagEnds<'s> {
+    pub(crate) fn new(content: &'s str) -> TagEnds<'s> {
+        TagEnds {
+            content,
+            read: 0,
+            ends: None,
+        }
+    }
+
+    /// What [`find_tag_end`] returns for the `{%` at `open`.
+    pub(crate) fn find(&mut self, open: usize) -> Option<usize> {
+        if self.read <= 4 * self.content.len() {
+            let end = find_tag_end(self.content, open);
+            self.read += end.unwrap_or(self.content.len()).saturating_sub(open);
+            return end;
+        }
+        let content = self.content;
+        let ends = self.ends.get_or_insert_with(|| all_tag_ends(content));
+        let index = ends.binary_search_by(|(start, _)| open.cmp(start)).ok()?;
+        ends.get(index).map(|&(_, end)| end)
+    }
+}
+
+/// The state machine of [`find_tag_end`], run backwards: where it stops from
+/// each byte follows from where it stops from the next one.
+fn all_tag_ends(content: &str) -> Vec<(usize, usize)> {
+    let mut ends = Vec::new();
+    // Where a search stops from the byte after this one, for each state.
+    let (mut normal, mut string, mut escape) = (None, None, None);
+    let mut next = 0;
+    for (pos, byte) in content.bytes().enumerate().rev() {
+        let from_string = match byte {
+            b'"' => normal,
+            b'\\' => escape,
+            _ => string,
+        };
+        normal = match byte {
+            b'"' => string,
+            b'%' if next == b'}' => Some(pos),
+            _ => normal,
+        };
+        escape = string;
+        string = from_string;
+        if byte == b'{' && next == b'%' {
+            ends.extend(normal.map(|end| (pos, end)));
+        }
+        next = byte;
+    }
+    ends
+}
+
 /// Whether a run of inline text puts a tag or a variable inside a URL.
 ///
 /// Ported from upstream's link plugin, which raises `href-format-invalid` for
@@ -83,13 +148,14 @@ pub fn find_tag_end(content: &str, start: usize) -> Option<usize> {
 #[must_use]
 pub fn contains_markdoc_tag_in_url(content: &str, protocols: &[&str]) -> bool {
     let bytes = content.as_bytes();
+    let mut ends = TagEnds::new(content);
     let mut pos = 0;
     while pos < bytes.len() {
         if bytes.get(pos..pos + OPEN.len()) != Some(OPEN.as_bytes()) {
             pos += 1;
             continue;
         }
-        if find_tag_end(content, pos).is_none() {
+        if ends.find(pos).is_none() {
             // An unclosed `{%` is not a tag. Step over the delimiter and keep
             // looking, as upstream does.
             pos += OPEN.len();
@@ -109,7 +175,36 @@ pub fn contains_markdoc_tag_in_url(content: &str, protocols: &[&str]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    proptest! {
+        #[test]
+        fn the_ends_of_all_tags_are_what_one_search_finds(
+            parts in proptest::collection::vec(
+                prop::sample::select(vec!["{%", "%}", "\"", "\\", "{", "%", "}", "x", "é", "\n"]),
+                0..40,
+            )
+        ) {
+            let content = parts.concat();
+            let expected: Vec<_> = content
+                .match_indices(OPEN)
+                .filter_map(|(open, _)| Some((open, find_tag_end(&content, open)?)))
+                .collect();
+            // Asked about each `{%` again and again, `TagEnds` reads enough to
+            // go over to the backward pass and its binary search.
+            let mut ends = TagEnds::new(&content);
+            for _ in 0..6 {
+                for (open, _) in content.match_indices(OPEN) {
+                    prop_assert_eq!(ends.find(open), find_tag_end(&content, open));
+                }
+            }
+            let mut ends = all_tag_ends(&content);
+            ends.reverse();
+            prop_assert_eq!(ends, expected);
+        }
+    }
 
     #[test]
     fn finds_the_closing_delimiter() {
