@@ -451,7 +451,7 @@ fn a_tag_over_two_lines_of_a_quoted_fence_is_read() {
     let tag = at(&document, &[0, 0, 1]);
     assert_eq!(tag.tag.as_deref(), Some("foo"));
     assert_eq!(tag.get("n"), Some(&Value::Number(1.0)));
-    assert!(tag.errors.is_empty());
+    assert_eq!(tag.errors, []);
 }
 
 #[test]
