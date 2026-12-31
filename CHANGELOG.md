@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.3] - 2026-12-31
+
 ### Fixed
 
 - **A tag left open in a fence with `process=true` closes with the fence.** The
@@ -517,7 +519,8 @@ crate builds on pulldown-cmark.
 - **MSRV 1.96** for the library, normalised across the Accent crates, on Rust
   edition 2024.
 
-[Unreleased]: https://github.com/zoosky/accent-proust/compare/v0.13.2...HEAD
+[Unreleased]: https://github.com/zoosky/accent-proust/compare/v0.13.3...HEAD
+[0.13.3]: https://github.com/zoosky/accent-proust/compare/v0.13.2...v0.13.3
 [0.13.2]: https://github.com/zoosky/accent-proust/compare/v0.13.1...v0.13.2
 [0.13.1]: https://github.com/zoosky/accent-proust/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/zoosky/accent-proust/compare/v0.12.4...v0.13.0
