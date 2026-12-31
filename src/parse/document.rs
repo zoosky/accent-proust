@@ -68,9 +68,68 @@ struct Fence {
     content_start: Option<usize>,
     /// Where the last line with content ends.
     content_end: usize,
+    /// Where the parts of `content` are in the source.
+    places: Places,
     /// Whether this is the part of an indented code block after a tag that
     /// split it, whose span is the lines it ends up holding.
     split: bool,
+}
+
+/// Where the parts of a fence's content are in the source.
+///
+/// A fence in a quote or a list item has the container's marker or indentation
+/// before each line, and the content has not. So the content is one part of the
+/// source only when no container is around the fence.
+#[derive(Default)]
+struct Places {
+    /// The start of each part, in the content and in the source.
+    parts: Vec<(usize, usize)>,
+    /// Where the last part ends, in the content and in the source.
+    end: (usize, usize),
+}
+
+impl Places {
+    /// Record that the next `len` bytes of the content are at `source`.
+    fn push(&mut self, len: usize, source: usize) {
+        if self.parts.is_empty() || self.end.1 != source {
+            self.parts.push((self.end.0, source));
+        }
+        self.end = (self.end.0 + len, source + len);
+    }
+
+    /// The part that holds the byte at `offset`, and that byte's place.
+    fn find(&self, offset: usize) -> (usize, usize) {
+        let part = self
+            .parts
+            .partition_point(|&(start, _)| start <= offset)
+            .saturating_sub(1);
+        let place = self
+            .parts
+            .get(part)
+            .map_or(offset, |&(start, source)| source + (offset - start));
+        (part, place)
+    }
+
+    /// The source of a range of the content that is not empty.
+    fn span(&self, range: &Range<usize>) -> Range<usize> {
+        self.find(range.start).1..self.find(range.end - 1).1 + 1
+    }
+
+    /// The source between the parts that `range` of the content runs over.
+    fn gaps(&self, range: &Range<usize>) -> impl Iterator<Item = Range<usize>> {
+        let first = self.find(range.start).0;
+        let last = self.find(range.end - 1).0;
+        self.parts
+            .get(first..=last)
+            .unwrap_or_default()
+            .windows(2)
+            .filter_map(|pair| match pair {
+                &[(start, source), (next, next_source)] => {
+                    Some(source + (next - start)..next_source)
+                }
+                _ => None,
+            })
+    }
 }
 
 /// A link or image the tokenizer has opened and not yet closed.
@@ -1468,6 +1527,7 @@ impl<'s, 'o> Builder<'s, 'o> {
                     info,
                     content: String::new(),
                     content_start: None,
+                    places: Places::default(),
                     split: false,
                 });
             }
@@ -1872,6 +1932,7 @@ impl<'s, 'o> Builder<'s, 'o> {
                 fence.span.start = span.start;
             }
         }
+        fence.places.push(piece.len(), span.start);
         fence.content.push_str(piece);
         if !blank {
             fence.content_end = span.end;
@@ -1902,6 +1963,7 @@ impl<'s, 'o> Builder<'s, 'o> {
             content: String::new(),
             content_start: None,
             content_end: tag.outer.end,
+            places: Places::default(),
             split: true,
         });
     }
@@ -1966,10 +2028,10 @@ impl<'s, 'o> Builder<'s, 'o> {
         }
 
         // `DIVERGENCES.md` entry 1: this is the opt-in path, not the default.
-        let base = fence.content_start.unwrap_or(fence.span.start);
-        let content = fence.content.clone();
         self.open(node);
-        self.fence_children(&content, base);
+        self.fence_children(&fence.content, &fence.places);
+        // `DIVERGENCES.md` entry 13: a tag left open closes with the fence.
+        self.close_block_tags();
         let node = self.pop();
         self.attach(node);
     }
@@ -1979,7 +2041,7 @@ impl<'s, 'o> Builder<'s, 'o> {
     /// The one subtlety is upstream's whitespace rule. A tag that is alone on
     /// its line absorbs the newline before it, so `foo\n{% x /%}\nbar` yields
     /// `"foo\n"`, the tag, `"\nbar"` rather than an empty line either side.
-    fn fence_children(&mut self, content: &str, base: usize) {
+    fn fence_children(&mut self, content: &str, places: &Places) {
         let mut ends = TagEnds::new(content);
         let mut cursor = 0;
         let mut pos = 0;
@@ -2020,27 +2082,35 @@ impl<'s, 'o> Builder<'s, 'o> {
                 }
                 _ => pos,
             };
-            self.push_fence_text(content, cursor..preceding_end, base);
-            let document_span = base + outer.start..base + outer.end;
+            self.push_fence_text(content, cursor..preceding_end, places);
+            let document_span = places.span(&outer);
             let pair = self.line_pair(&document_span);
+            let quote_markers = places
+                .gaps(&outer)
+                .flat_map(|gap| {
+                    let bytes = self.slice(&gap).bytes();
+                    gap.zip(bytes)
+                        .filter_map(|(at, byte)| (byte == b'>').then_some(at))
+                })
+                .collect();
             let span = TagSpan {
+                inner: document_span.start + OPEN.len()..document_span.end - CLOSE.len(),
                 outer: document_span,
-                inner: base + pos + OPEN.len()..base + end,
                 lines: [
                     pair.first().copied().unwrap_or(0),
                     pair.get(1).copied().unwrap_or(0),
                 ],
-                quote_markers: Vec::new(),
+                quote_markers,
                 nested: false,
             };
             self.tag(&span, false);
             cursor = outer.end;
             pos = outer.end;
         }
-        self.push_fence_text(content, cursor..content.len(), base);
+        self.push_fence_text(content, cursor..content.len(), places);
     }
 
-    fn push_fence_text(&mut self, content: &str, range: Range<usize>, base: usize) {
+    fn push_fence_text(&mut self, content: &str, range: Range<usize>, places: &Places) {
         let Some(text) = content.get(range.clone()) else {
             return;
         };
@@ -2048,7 +2118,7 @@ impl<'s, 'o> Builder<'s, 'o> {
             // Upstream emits the empty text token and `handleToken` drops it.
             return;
         }
-        let node = self.text_node(text.to_string(), base + range.start..base + range.end);
+        let node = self.text_node(text.to_string(), places.span(&range));
         self.attach(node);
     }
 

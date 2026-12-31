@@ -21,7 +21,7 @@
 
 mod support;
 
-use accent_proust::ast::NodeType;
+use accent_proust::ast::{Location, NodeType, Value};
 use accent_proust::parse::parse;
 use support::{at, attribute, dedent, outline};
 
@@ -380,6 +380,78 @@ document
     text content=\"hello {%\\n\"
 "
     );
+}
+
+#[test]
+fn a_tag_left_open_in_a_fence_closes_with_the_fence() {
+    // `DIVERGENCES.md` entry 13. The text after the fence is outside it.
+    let source = "``` {% process=true %}\na {% foo %}b {% bar %}c\n```\n\nafter";
+    assert_eq!(
+        outline(&parse(source)),
+        "\
+document
+  fence content=\"a {% foo %}b {% bar %}c\\n\" process=true
+    text content=\"a \"
+    tag[foo] !missing-closing
+      text content=\"b \"
+      tag[bar] !missing-closing
+        text content=\"c\\n\"
+  paragraph
+    inline
+      text content=\"after\"
+"
+    );
+}
+
+/// The source at the location of each tag, text, and error in `source`.
+fn located(source: &str) -> Vec<&str> {
+    fn walk<'s>(node: &accent_proust::ast::Node<'_>, source: &'s str, out: &mut Vec<&'s str>) {
+        if matches!(
+            node.node_type,
+            NodeType::Tag | NodeType::Text | NodeType::Error
+        ) {
+            let span = node.location.as_ref().map(Location::span);
+            out.push(span.and_then(|span| source.get(span)).unwrap_or("no place"));
+        }
+        for child in &node.children {
+            walk(child, source, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&parse(source), source, &mut out);
+    out
+}
+
+#[test]
+fn a_tag_in_a_fence_in_a_container_has_its_place() {
+    for (open, prefix) in [("> ", "> "), ("- ", "  "), ("> 1. ", ">    "), ("", "")] {
+        let source = format!(
+            "{open}``` {{% process=true %}}\n{prefix}a\n{prefix}b {{% foo /%}} c {{% bar %}}\n\
+             {prefix}d{{% /bar %}}\n{prefix}```\n"
+        );
+        assert_eq!(
+            located(&source),
+            [
+                format!("a\n{prefix}b ").as_str(),
+                "{% foo /%}",
+                " c ",
+                format!("{{% bar %}}\n{prefix}d{{% /bar %}}").as_str(),
+                format!("\n{prefix}d").as_str(),
+                "\n",
+            ],
+            "{source:?}"
+        );
+    }
+}
+
+#[test]
+fn a_tag_over_two_lines_of_a_quoted_fence_is_read() {
+    let source = "> ``` {% process=true %}\n> a\n> {% foo\n>   n=1 /%}\n> ```\n";
+    let document = parse(source);
+    let tag = at(&document, &[0, 0, 1]);
+    assert_eq!(tag.tag.as_deref(), Some("foo"));
+    assert_eq!(tag.get("n"), Some(&Value::Number(1.0)));
+    assert!(tag.errors.is_empty());
 }
 
 #[test]
