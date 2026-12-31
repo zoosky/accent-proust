@@ -390,7 +390,9 @@ tokenizer's:
 
 - **A tag left open when its container closes closes with it** and reports
   `missing-closing`, as an inline tag left open at the end of its paragraph
-  does. A closing tag after the container reports `missing-opening`.
+  does. A closing tag after the container reports `missing-opening`. A tag left
+  open in a fence with `{% process=true %}` closes with the fence in the same
+  way.
 - **A tag's later lines must continue the container.** If a multi-line opening
   drops the quote's `>` or the item's indentation on a later line, the
   container ends at that line. The tag is still read whole, but what follows it

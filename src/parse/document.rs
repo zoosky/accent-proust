@@ -68,9 +68,86 @@ struct Fence {
     content_start: Option<usize>,
     /// Where the last line with content ends.
     content_end: usize,
+    /// Where the parts of `content` are in the source.
+    places: Places,
     /// Whether this is the part of an indented code block after a tag that
     /// split it, whose span is the lines it ends up holding.
     split: bool,
+}
+
+/// Where the parts of a fence's content are in the source.
+///
+/// A fence in a quote or a list item has the container's marker or indentation
+/// before each line, and the content has not. So the content is one part of the
+/// source only when no container is around the fence.
+#[derive(Default)]
+struct Places {
+    parts: Vec<Part>,
+    /// The length of the content.
+    len: usize,
+}
+
+/// One part of a fence's content that is also one part of the source.
+struct Part {
+    /// Where it starts in the content.
+    start: usize,
+    /// Where it is in the source. It can be shorter there than in the content:
+    /// a tab that is partly indentation leaves spaces.
+    source: Range<usize>,
+}
+
+impl Places {
+    /// Record that the next `len` bytes of the content are at `source`.
+    fn push(&mut self, len: usize, source: Range<usize>) {
+        let start = self.len;
+        self.len += len;
+        if let Some(last) = self.parts.last_mut()
+            && last.source.end == source.start
+            && start - last.start == last.source.len()
+        {
+            last.source.end = source.end;
+        } else {
+            self.parts.push(Part { start, source });
+        }
+    }
+
+    /// The index of the part that holds the byte at `offset`.
+    fn part(&self, offset: usize) -> usize {
+        self.parts
+            .partition_point(|part| part.start <= offset)
+            .saturating_sub(1)
+    }
+
+    /// The place in the source of the byte at `offset`, or the end of its part
+    /// when the source has no such byte.
+    fn place(&self, offset: usize) -> usize {
+        self.parts.get(self.part(offset)).map_or(offset, |part| {
+            (part.source.start + (offset - part.start)).min(part.source.end)
+        })
+    }
+
+    /// The source of a range of the content that is not empty.
+    fn span(&self, range: &Range<usize>) -> Range<usize> {
+        let last = range.end.saturating_sub(1);
+        let limit = self
+            .parts
+            .get(self.part(last))
+            .map_or(range.end, |part| part.source.end);
+        self.place(range.start)..(self.place(last) + 1).min(limit)
+    }
+
+    /// The source between the parts that `range` of the content runs over.
+    fn gaps(&self, range: &Range<usize>) -> impl Iterator<Item = Range<usize>> {
+        let parts = self.part(range.start)..=self.part(range.end.saturating_sub(1));
+        self.parts
+            .get(parts)
+            .unwrap_or_default()
+            .windows(2)
+            .filter_map(|pair| match pair {
+                [part, next] => Some(part.source.end..next.source.start),
+                _ => None,
+            })
+    }
 }
 
 /// A link or image the tokenizer has opened and not yet closed.
@@ -1468,6 +1545,7 @@ impl<'s, 'o> Builder<'s, 'o> {
                     info,
                     content: String::new(),
                     content_start: None,
+                    places: Places::default(),
                     split: false,
                 });
             }
@@ -1872,6 +1950,7 @@ impl<'s, 'o> Builder<'s, 'o> {
                 fence.span.start = span.start;
             }
         }
+        fence.places.push(piece.len(), span.clone());
         fence.content.push_str(piece);
         if !blank {
             fence.content_end = span.end;
@@ -1902,6 +1981,7 @@ impl<'s, 'o> Builder<'s, 'o> {
             content: String::new(),
             content_start: None,
             content_end: tag.outer.end,
+            places: Places::default(),
             split: true,
         });
     }
@@ -1966,10 +2046,10 @@ impl<'s, 'o> Builder<'s, 'o> {
         }
 
         // `DIVERGENCES.md` entry 1: this is the opt-in path, not the default.
-        let base = fence.content_start.unwrap_or(fence.span.start);
-        let content = fence.content.clone();
         self.open(node);
-        self.fence_children(&content, base);
+        self.fence_children(&fence.content, &fence.places);
+        // `DIVERGENCES.md` entry 13: a tag left open closes with the fence.
+        self.close_block_tags();
         let node = self.pop();
         self.attach(node);
     }
@@ -1979,7 +2059,7 @@ impl<'s, 'o> Builder<'s, 'o> {
     /// The one subtlety is upstream's whitespace rule. A tag that is alone on
     /// its line absorbs the newline before it, so `foo\n{% x /%}\nbar` yields
     /// `"foo\n"`, the tag, `"\nbar"` rather than an empty line either side.
-    fn fence_children(&mut self, content: &str, base: usize) {
+    fn fence_children(&mut self, content: &str, places: &Places) {
         let mut ends = TagEnds::new(content);
         let mut cursor = 0;
         let mut pos = 0;
@@ -2020,27 +2100,36 @@ impl<'s, 'o> Builder<'s, 'o> {
                 }
                 _ => pos,
             };
-            self.push_fence_text(content, cursor..preceding_end, base);
-            let document_span = base + outer.start..base + outer.end;
+            self.push_fence_text(content, cursor..preceding_end, places);
+            let document_span = places.span(&outer);
             let pair = self.line_pair(&document_span);
+            let quote_markers = places
+                .gaps(&outer)
+                .flat_map(|gap| {
+                    let bytes = self.slice(&gap).bytes();
+                    gap.zip(bytes)
+                        .filter_map(|(at, byte)| (byte == b'>').then_some(at))
+                })
+                .collect();
             let span = TagSpan {
+                inner: document_span.start + OPEN.len()
+                    ..document_span.end.saturating_sub(CLOSE.len()),
                 outer: document_span,
-                inner: base + pos + OPEN.len()..base + end,
                 lines: [
                     pair.first().copied().unwrap_or(0),
                     pair.get(1).copied().unwrap_or(0),
                 ],
-                quote_markers: Vec::new(),
+                quote_markers,
                 nested: false,
             };
             self.tag(&span, false);
             cursor = outer.end;
             pos = outer.end;
         }
-        self.push_fence_text(content, cursor..content.len(), base);
+        self.push_fence_text(content, cursor..content.len(), places);
     }
 
-    fn push_fence_text(&mut self, content: &str, range: Range<usize>, base: usize) {
+    fn push_fence_text(&mut self, content: &str, range: Range<usize>, places: &Places) {
         let Some(text) = content.get(range.clone()) else {
             return;
         };
@@ -2048,7 +2137,7 @@ impl<'s, 'o> Builder<'s, 'o> {
             // Upstream emits the empty text token and `handleToken` drops it.
             return;
         }
-        let node = self.text_node(text.to_string(), base + range.start..base + range.end);
+        let node = self.text_node(text.to_string(), places.span(&range));
         self.attach(node);
     }
 

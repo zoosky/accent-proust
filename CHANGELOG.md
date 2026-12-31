@@ -6,6 +6,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A tag left open in a fence with `process=true` closes with the fence.** The
+  fence stayed open, so it took in the rest of the document.
+- **A tag in such a fence in a quote or a list item is read from its own
+  place.** After the first line, the tag's text and its position came from
+  another part of the source. The same was true for a fence with Windows line
+  ends.
+
 ## [0.13.2] - 2026-12-30
 
 ### Added
