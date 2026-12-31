@@ -445,6 +445,22 @@ fn a_tag_in_a_fence_in_a_container_has_its_place() {
 }
 
 #[test]
+fn a_tag_in_a_fence_has_its_place_after_a_tab_or_a_windows_line_end() {
+    for (source, expected) in [
+        (
+            "1. ``` {% process=true %}\n   b\n\t{% foo /%} y\n   ```\n",
+            ["b\n\t", "{% foo /%}", " y\n"],
+        ),
+        (
+            "``` {% process=true %}\r\na\r\n{% foo /%} y\r\n```\r\n",
+            ["a\r\n", "{% foo /%}", " y\r\n"],
+        ),
+    ] {
+        assert_eq!(located(source), expected, "{source:?}");
+    }
+}
+
+#[test]
 fn a_tag_over_two_lines_of_a_quoted_fence_is_read() {
     let source = "> ``` {% process=true %}\n> a\n> {% foo\n>   n=1 /%}\n> ```\n";
     let document = parse(source);

@@ -82,51 +82,69 @@ struct Fence {
 /// source only when no container is around the fence.
 #[derive(Default)]
 struct Places {
-    /// The start of each part, in the content and in the source.
-    parts: Vec<(usize, usize)>,
-    /// Where the last part ends, in the content and in the source.
-    end: (usize, usize),
+    parts: Vec<Part>,
+    /// The length of the content.
+    len: usize,
+}
+
+/// One part of a fence's content that is also one part of the source.
+struct Part {
+    /// Where it starts in the content.
+    start: usize,
+    /// Where it is in the source. It can be shorter there than in the content:
+    /// a tab that is partly indentation leaves spaces.
+    source: Range<usize>,
 }
 
 impl Places {
     /// Record that the next `len` bytes of the content are at `source`.
-    fn push(&mut self, len: usize, source: usize) {
-        if self.parts.is_empty() || self.end.1 != source {
-            self.parts.push((self.end.0, source));
+    fn push(&mut self, len: usize, source: Range<usize>) {
+        let start = self.len;
+        self.len += len;
+        if let Some(last) = self.parts.last_mut()
+            && last.source.end == source.start
+            && start - last.start == last.source.len()
+        {
+            last.source.end = source.end;
+        } else {
+            self.parts.push(Part { start, source });
         }
-        self.end = (self.end.0 + len, source + len);
     }
 
-    /// The part that holds the byte at `offset`, and that byte's place.
-    fn find(&self, offset: usize) -> (usize, usize) {
-        let part = self
-            .parts
-            .partition_point(|&(start, _)| start <= offset)
-            .saturating_sub(1);
-        let place = self
-            .parts
-            .get(part)
-            .map_or(offset, |&(start, source)| source + (offset - start));
-        (part, place)
+    /// The index of the part that holds the byte at `offset`.
+    fn part(&self, offset: usize) -> usize {
+        self.parts
+            .partition_point(|part| part.start <= offset)
+            .saturating_sub(1)
+    }
+
+    /// The place in the source of the byte at `offset`, or the end of its part
+    /// when the source has no such byte.
+    fn place(&self, offset: usize) -> usize {
+        self.parts.get(self.part(offset)).map_or(offset, |part| {
+            (part.source.start + (offset - part.start)).min(part.source.end)
+        })
     }
 
     /// The source of a range of the content that is not empty.
     fn span(&self, range: &Range<usize>) -> Range<usize> {
-        self.find(range.start).1..self.find(range.end - 1).1 + 1
+        let last = range.end.saturating_sub(1);
+        let limit = self
+            .parts
+            .get(self.part(last))
+            .map_or(range.end, |part| part.source.end);
+        self.place(range.start)..(self.place(last) + 1).min(limit)
     }
 
     /// The source between the parts that `range` of the content runs over.
     fn gaps(&self, range: &Range<usize>) -> impl Iterator<Item = Range<usize>> {
-        let first = self.find(range.start).0;
-        let last = self.find(range.end - 1).0;
+        let parts = self.part(range.start)..=self.part(range.end.saturating_sub(1));
         self.parts
-            .get(first..=last)
+            .get(parts)
             .unwrap_or_default()
             .windows(2)
             .filter_map(|pair| match pair {
-                &[(start, source), (next, next_source)] => {
-                    Some(source + (next - start)..next_source)
-                }
+                [part, next] => Some(part.source.end..next.source.start),
                 _ => None,
             })
     }
@@ -1932,7 +1950,7 @@ impl<'s, 'o> Builder<'s, 'o> {
                 fence.span.start = span.start;
             }
         }
-        fence.places.push(piece.len(), span.start);
+        fence.places.push(piece.len(), span.clone());
         fence.content.push_str(piece);
         if !blank {
             fence.content_end = span.end;
@@ -2094,7 +2112,8 @@ impl<'s, 'o> Builder<'s, 'o> {
                 })
                 .collect();
             let span = TagSpan {
-                inner: document_span.start + OPEN.len()..document_span.end - CLOSE.len(),
+                inner: document_span.start + OPEN.len()
+                    ..document_span.end.saturating_sub(CLOSE.len()),
                 outer: document_span,
                 lines: [
                     pair.first().copied().unwrap_or(0),
